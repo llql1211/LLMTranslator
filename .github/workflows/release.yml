@@ -1,7 +1,7 @@
 name: Release
 
 # 推送 vX.Y.Z 标签（或手动指定标签）时校验版本、跑测试，并发布 GitHub Release。
-# 发布说明取自 docs/CHANGELOG.md 中对应版本节，不写提交哈希。
+# 发布说明取自 docs/CHANGELOG.md 中对应的「## [X.Y.Z] - 日期」版本节，不写提交哈希。
 
 on:
   push:
@@ -80,14 +80,19 @@ jobs:
               raise SystemExit(f"pyproject version {actual} does not match tag {version}")
 
           lines = pathlib.Path("docs/CHANGELOG.md").read_text(encoding="utf-8").splitlines()
+          heading = f"## [{version}] - "
           start = next(
-              (i for i, line in enumerate(lines) if line.startswith(f"## v{version}（")),
+              (i for i, line in enumerate(lines) if line.startswith(heading)),
               None,
           )
           if start is None:
-              raise SystemExit(f"CHANGELOG has no section for v{version}")
+              raise SystemExit(f"CHANGELOG has no section starting with '{heading}YYYY-MM-DD'")
           end = next(
-              (i for i in range(start + 1, len(lines)) if lines[i].startswith("## ")),
+              (
+                  i for i in range(start + 1, len(lines))
+                  if lines[i].startswith("## ")
+                  or (lines[i].startswith("[") and "]:" in lines[i])
+              ),
               len(lines),
           )
           notes = "\n".join(lines[start + 1 : end]).strip()
