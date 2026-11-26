@@ -1,32 +1,44 @@
 <!--
-维护规则：未发布在最上面；按 feat / fix / test / docs / chore 分组，空分组删除；
-发布时把「未发布」改为版本号，再在最上面新建空的「未发布」；不写提交哈希。
+维护规则：
+- 本文件遵循 Keep a Changelog 1.1.0 与 Semantic Versioning 2.0.0。
+- [未发布] 在最上面；已发布版本按新到旧排列，必须带日期（YYYY-MM-DD）。
+- 只记录用户可见的改动，分组为 Added / Changed / Deprecated / Removed / Fixed / Security，只显示非空分组。
+- 发布时：把 [未发布] 改为“[X.Y.Z] - 日期”，再在最上面新建空的 [未发布]，并补版本对比链接。
+- 因严重 bug 撤下的版本标 [YANKED]，不要删掉条目。
+- 版本号不带 v，git tag 带 v；compare 链接里的版本号与实际 tag 名逐字一致。
+- fork 仓库（可选）：用 +fork.N 时，N 是构建元数据，不参与优先级比较；换上游基线时 N 重置为 1。
+- fork 仓库（可选）：改动被上游收录后，原条目加删除线并注明收录版本、日期、PR 号；可加「上游收录情况」小节汇总。
 -->
 
-# 更新日志
+# Changelog
+
+All notable changes to this project will be documented in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/),
+and this project adheres to [Semantic Versioning](https://semver.org/lang/zh-CN/).
 
 本文件从 0.2.0 开始记录，此前版本不做逐条追溯。
 
-## 未发布
+## [未发布]
 
-## v0.3.0（2026-11-26）
+## [0.3.0] - 2026-11-26
 
-### feat
+### Added
 
 - API 密钥改为独立存储在用户数据目录，不再写入 `data/config.toml`；新增 `pixi run config set-key` 写入密钥，配置查看、命令行读取与日志只显示脱敏状态
 - 译文弹窗字体与字号可通过 `tooltip_font_family` / `tooltip_font_size` 配置，未配置时沿用原内置字体
 
-### fix
-
-- 弹窗高度改为按控件实际折行数伸展，修复字号变化后估算偏小导致末行被裁的问题
-
-### docs
+### Changed
 
 - 配置参考与 README 补充密钥存储说明，配置模板移除 `api_key` 字段
 
-## v0.2.0（2026-11-25）
+### Fixed
 
-### feat
+- 弹窗高度改为按控件实际折行数伸展，修复字号变化后估算偏小导致末行被裁的问题
+
+## [0.2.0] - 2026-11-25
+
+### Added
 
 - 命令行查看与修改配置（`pixi run config show / get / set`），保留原注释与排版，写入前后自动校验
 - 统一终端日志格式，每轮翻译结束输出耗时与 token 统计
@@ -34,14 +46,14 @@
 - 右上角提示框按等待、翻译中、出错、退出四种状态改变强调条颜色
 - 弹窗加大字号与留白，边框和选中高亮从主题色推导；译文排版去掉多余空白
 
-### fix
+### Changed
+
+- README 精简并拆分文档到 `docs/`，补充运行截图
+- 采用 MIT 许可证，版本号升至 0.2.0
+
+### Fixed
 
 - 显式设置 `theme` 后，旧颜色字段仍覆盖浅色模式配色的问题
 
-### docs
-
-- README 精简并拆分文档到 `docs/`，补充运行截图
-
-### chore
-
-- 采用 MIT 许可证，版本号升至 0.2.0
+[未发布]: <https://github.com/llql1211/LLMTranslator/compare/v0.3.0...HEAD>
+[0.3.0]: <https://github.com/llql1211/LLMTranslator/compare/v0.2.0...v0.3.0>
