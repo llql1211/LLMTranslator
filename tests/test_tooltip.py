@@ -34,6 +34,34 @@ class FakeMeasuredText(FakeText):
         return (self.display_lines,)
 
 
+class FakeStreamText(FakeMeasuredText):
+    """模拟流式刷新用到的 Text：文本缓冲、视口位置与增删改记录"""
+
+    def __init__(self, display_lines=1, at_bottom=True):
+        super().__init__(display_lines)
+        self.value = ""
+        self.deleted_at = []
+        self.inserted = []
+        self.at_bottom = at_bottom
+        self.saw_end = False
+
+    def yview(self):
+        return (0.0, 1.0) if self.at_bottom else (0.2, 0.8)
+
+    def see(self, _index):
+        self.saw_end = True
+
+    def delete(self, start, _end):
+        # refresh_stream_text 只会用 "1.0 + N chars" 定位
+        n = int(start.split("+")[1].replace("chars", "").strip())
+        self.deleted_at.append(n)
+        self.value = self.value[:n]
+
+    def insert(self, _index, text):
+        self.inserted.append(text)
+        self.value += text
+
+
 class FakeRoot:
     """假 Tk 根窗口"""
 
@@ -68,6 +96,7 @@ class FakeTkinter:
     """只够 _create_tooltip_window 用的假 tkinter，避免测试真的弹出窗口"""
 
     WORD = "word"
+    CHAR = "char"
     FLAT = "flat"
     BOTH = "both"
 
@@ -134,6 +163,13 @@ def test_window_size_comes_from_arguments(app, monkeypatch):
 
     assert fake.text.kwargs["width"] == 30
     assert fake.text.kwargs["height"] == 8
+
+
+def test_window_wraps_by_char_to_avoid_reflow(app, monkeypatch):
+    """WORD 折行会在标点处重排整段中日韩文字，CHAR 才能只追加不回流"""
+    fake = create_window(app, monkeypatch)
+
+    assert fake.text.kwargs["wrap"] == "char"
 
 
 def test_window_is_positioned_by_mouse_plus_offsets(app, monkeypatch):
@@ -240,6 +276,63 @@ def test_fit_height_caps_real_display_lines(app):
     app._fit_tooltip_height(area, "一" * 300, 30, 8)
 
     assert area.height == 8
+
+
+def test_fit_height_returns_display_lines(app):
+    """返回真实折行数，供调用方判断内容是否超出可视区"""
+    area = FakeMeasuredText(5)
+
+    assert app._fit_tooltip_height(area, "一" * 100, 30, 8) == 5
+
+
+def test_stream_refresh_appends_only_new_suffix():
+    """流式刷新只追加新增部分，不整段删光重插（否则滚动位置会被重置）"""
+    area = FakeStreamText()
+
+    current = ui.refresh_stream_text(area, "", "你好", 30, 8)
+    ui.refresh_stream_text(area, current, "你好，世界", 30, 8)
+
+    assert area.value == "你好，世界"
+    assert area.deleted_at == []
+    assert area.inserted == ["你好", "，世界"]
+
+
+def test_stream_refresh_only_rewrites_diverged_tail():
+    """公共前缀之后的内容变化时，只重写变化的那一段"""
+    area = FakeStreamText()
+
+    current = ui.refresh_stream_text(area, "", "hello X", 30, 8)
+    ui.refresh_stream_text(area, current, "hello world", 30, 8)
+
+    assert area.value == "hello world"
+    assert area.deleted_at == [6]  # 公共前缀 "hello " 之后被重写
+    assert area.inserted == ["hello X", "world"]
+
+
+def test_stream_refresh_never_scrolls_while_content_fits():
+    """内容放得下时不调 see——每帧都调会因末尾隐式换行产生像素级闪烁"""
+    area = FakeStreamText(display_lines=5, at_bottom=True)
+
+    ui.refresh_stream_text(area, "", "abc", 30, 8)
+
+    assert area.saw_end is False
+
+
+def test_stream_refresh_follows_only_when_overflowing_at_bottom():
+    """只有内容超出上限、且用户原本停在底部时才跟随"""
+    at_bottom = FakeStreamText(display_lines=12, at_bottom=True)
+    scrolled_up = FakeStreamText(display_lines=12, at_bottom=False)
+
+    ui.refresh_stream_text(at_bottom, "", "abc", 30, 8)
+    ui.refresh_stream_text(scrolled_up, "", "abc", 30, 8)
+
+    assert at_bottom.saw_end is True
+    assert scrolled_up.saw_end is False
+
+
+def test_is_at_bottom_defaults_to_true_without_scroll_info():
+    """拿不到滚动信息的测试替身按停在底部处理，保持原有自动跟随"""
+    assert ui.is_at_bottom(FakeText()) is True
 
 
 def test_fit_height_uses_configured_width(app):

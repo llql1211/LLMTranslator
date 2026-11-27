@@ -16,8 +16,8 @@ tooltip_background_color_dark = "#2B2B2B"
 tooltip_text_color_dark = "#EAEAEA"
 tooltip_offset_x = 20
 tooltip_offset_y = 20
-tooltip_result_max_width = 30
-tooltip_result_max_height = 8
+tooltip_result_max_width = 36
+tooltip_result_max_height = 12
 tooltip_duration_ms = 1500
 # 译文弹窗字体与字号（磅），重启后生效；字体名填本机已安装的字体
 tooltip_font_family = "Microsoft YaHei"

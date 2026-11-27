@@ -151,7 +151,9 @@ def create_tooltip_window(
 
     text_area = tk.Text(
         root,
-        wrap=tk.WORD,
+        # 按字符折行：WORD 模式遇到标点会重新折整段中日韩文字，
+        # 让已经显示的字符突然跳到下一行；CHAR 只在末尾追加，不会回流
+        wrap=tk.CHAR,
         font=(settings.font_family, settings.font_size),
         width=w,
         height=h,
@@ -256,19 +258,26 @@ def estimate_display_lines(text: str, width: int) -> int:
     return total
 
 
-def fit_tooltip_height(text_area, text: str, w: int, max_height: int) -> None:
+def fit_tooltip_height(text_area, text: str, w: int, max_height: int) -> int:
     """
     按内容真实折行数伸展，到 max_height 行封顶，超出部分靠内部滚动查看
 
     字号、内边距和字体的实际宽度都会影响折行，粗略估算可能少算一行而裁掉末行；
-    控件已映射时直接问 Tk，未映射（或测试替身）时才退回估算。
+    控件已映射时直接问 Tk，未映射（或测试替身）时才退回估算。返回实际折行数，
+    供流式刷新判断内容是否真的超出可视区。
+
+    不在这里调 update_idletasks()：控件映射后 count 立即返回准确值，而强制刷新
+    会让一帧之内出现多次重绘，用户看到文字先偏一下再弹回来。
     """
     lines = None
     try:
-        # 先刷新布局：未刷新时控件宽度报 1、displaylines 也是过时值
-        text_area.update_idletasks()
         if text_area.winfo_width() > 1:
             lines = text_area.count("1.0", "end", "displaylines")[0]
+        else:
+            # 首次测量时控件还没布局，刷新一次即可
+            text_area.update_idletasks()
+            if text_area.winfo_width() > 1:
+                lines = text_area.count("1.0", "end", "displaylines")[0]
     except (AttributeError, IndexError, TypeError, tkinter.TclError):
         pass
     if lines is None:
@@ -277,7 +286,58 @@ def fit_tooltip_height(text_area, text: str, w: int, max_height: int) -> None:
         text_area.config(height=max(1, min(max_height, lines)))
     except tkinter.TclError:
         # 延迟回调执行时窗口可能已被关掉
-        pass
+        return 0
+    return lines
+
+
+def _common_prefix_len(a: str, b: str) -> int:
+    """两个字符串的最长公共前缀长度"""
+    limit = min(len(a), len(b))
+    i = 0
+    while i < limit and a[i] == b[i]:
+        i += 1
+    return i
+
+
+def is_at_bottom(text_area) -> bool:
+    """判断视口是否停在末尾；拿不到滚动信息时按停在末尾处理，保持自动跟随"""
+    try:
+        return text_area.yview()[1] >= 0.999
+    except (AttributeError, IndexError, TypeError, tkinter.TclError):
+        return True
+
+
+def sync_stream_text(text_area, current: str, display: str) -> str:
+    """
+    增量写入流式文本，只改动与上一帧不同的尾部
+
+    整段删光重插会重置滚动位置，用户滚上去读的内容会被下一轮冲掉；
+    这里只删除公共前缀之后的内容，再补上新的后缀。返回 display 供下次比较。
+    """
+    prefix = _common_prefix_len(current, display)
+    if prefix < len(current):
+        text_area.delete(f"1.0 + {prefix} chars", tkinter.END)
+    suffix = display[prefix:]
+    if suffix:
+        text_area.insert(tkinter.END, suffix)
+    return display
+
+
+def refresh_stream_text(text_area, current: str, display: str, w: int, h: int) -> str:
+    """
+    刷新一帧流式译文：增量写文本、伸展高度，并仅在用户原本停在底部时跟随
+
+    先记录滚动位置再改文本：只有用户没主动滚上去看别处，才把视口拉到最新一行。
+    返回写入后的文本，供下一帧比较。
+    """
+    follow = is_at_bottom(text_area)
+    updated = sync_stream_text(text_area, current, display)
+    lines = fit_tooltip_height(text_area, display, w, h)
+    # 只有内容真的超出可视区才滚动。此前每帧都调用 see(END)，即使行数没变：
+    # Tk 会为末尾隐式换行多滚几个像素，下一帧布局重算又弹回，形成轻微闪烁。
+    if follow and lines > h:
+        text_area.see(tkinter.END)
+    return updated
 
 
 def show_tooltip(
@@ -390,8 +450,11 @@ def show_streaming_tooltip(
             except queue.Empty:
                 return latest
 
+    rendered = ""
+
     def poll():
         """在 Tk 线程内刷新弹窗"""
+        nonlocal rendered
         root, text_area = _TOOLTIP_ROOT, _TOOLTIP_TEXT
         if not root or not text_area or not root.winfo_exists():
             return
@@ -399,10 +462,7 @@ def show_streaming_tooltip(
         latest = drain()
         if latest is not None:
             display = normalize_result(latest)
-            text_area.delete("1.0", tkinter.END)
-            text_area.insert(tkinter.END, display)
-            fit_tooltip_height(text_area, display, w, h)
-            text_area.see(tkinter.END)
+            rendered = refresh_stream_text(text_area, rendered, display, w, h)
 
         if not finished.is_set():
             root.after(STREAM_POLL_MS, poll)

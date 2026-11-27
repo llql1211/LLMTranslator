@@ -285,8 +285,8 @@ def _create_tooltip_window(x: int, y: int, w: int, h: int) -> tuple:
     return ui.create_tooltip_window(x, y, w, h, _ui_settings(), tk=tkinter)
 
 
-def _fit_tooltip_height(text_area, text_value: str, w: int, max_height: int) -> None:
-    ui.fit_tooltip_height(text_area, text_value, w, max_height)
+def _fit_tooltip_height(text_area, text_value: str, w: int, max_height: int) -> int:
+    return ui.fit_tooltip_height(text_area, text_value, w, max_height)
 
 
 def show_tooltip(text_value: str, w: int, h: int, mode) -> None:

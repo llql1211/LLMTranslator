@@ -56,8 +56,8 @@ pixi run config set-key paratera          # 省略值时从标准输入读取，
 | `tooltip_background_color_dark` | 深色弹窗背景 | `#2B2B2B` |
 | `tooltip_text_color_dark` | 深色弹窗文字 | `#EAEAEA` |
 | `tooltip_offset_x` / `tooltip_offset_y` | 弹窗相对鼠标的偏移（像素） | `20` / `20` |
-| `tooltip_result_max_width` | 结果弹窗宽度（字符数） | `30` |
-| `tooltip_result_max_height` | 结果弹窗高度（行数），超出后内部滚动 | `8` |
+| `tooltip_result_max_width` | 结果弹窗宽度（字符数） | `36` |
+| `tooltip_result_max_height` | 结果弹窗高度（行数），超出后内部滚动 | `12` |
 | `tooltip_duration_ms` | 错误提示弹窗自动关闭时间（毫秒） | `1500` |
 | `tooltip_font_family` | 译文弹窗字体名（本机已安装的字体） | `Microsoft YaHei` |
 | `tooltip_font_size` | 译文弹窗字号（磅），须为 6~72 的整数 | `11` |
