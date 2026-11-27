@@ -173,11 +173,11 @@ def test_window_disables_tk_wrapping(app, monkeypatch):
     assert fake.text.kwargs["wrap"] == "none"
 
 
-def test_window_is_positioned_by_mouse_plus_offsets(app, monkeypatch):
+def test_window_is_positioned_at_given_coordinates(app, monkeypatch):
+    """定位由 tooltip_position 算好，建窗函数只负责按给定坐标摆放"""
     fake = create_window(app, monkeypatch, x=11, y=22)
 
-    expected = f"+{11 + app.TOOLTIP_OFFSET_X}+{22 + app.TOOLTIP_OFFSET_Y}"
-    assert fake.root.geometry_str == expected
+    assert fake.root.geometry_str == "+11+22"
 
 
 # ===== estimate_display_lines =====

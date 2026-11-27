@@ -25,8 +25,8 @@
 
 ## 弹窗位置或大小不合适
 
-- `tooltip_offset_x` / `tooltip_offset_y` 控制相对鼠标的偏移；
-- `tooltip_result_max_width` / `tooltip_result_max_height` 控制宽度（字符数）与高度（行数），超出上限后弹窗内部可滚动。
+- `tooltip_offset_x` / `tooltip_offset_y` 控制弹窗与鼠标的间距。弹窗默认出现在鼠标右下方，靠近屏幕边缘时依次尝试左下、右上、左上；四个方向都放不下时贴边显示，不会被裁到屏幕外；
+- `tooltip_result_max_width` / `tooltip_result_max_height` 控制宽度（字符数）与高度（行数），超出上限后弹窗内部可滚动。定位时按最大高度预留空间，所以流式译文变长时弹窗不会跟着挪位置。
 
 ## 翻译质量不理想
 

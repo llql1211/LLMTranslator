@@ -248,6 +248,7 @@ def translate_stream(text_value: str):
 
 STREAM_POLL_MS = ui.STREAM_POLL_MS
 estimate_display_lines = ui.estimate_display_lines
+compute_tooltip_position = ui.compute_tooltip_position
 
 
 def _tooltip_colors() -> tuple[str, str]:

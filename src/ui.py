@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import queue
+import sys
 import threading
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass
 from typing import Literal
 
@@ -17,6 +18,117 @@ from pynput import mouse
 from logger import error, info, warn
 
 STREAM_POLL_MS = 50
+
+
+# ---------------------------------------------------------------------------
+# 弹窗定位
+#
+# 位置计算是纯函数：给光标、弹窗像素尺寸、屏幕范围和鼠标间距，返回左上角坐标。
+# 它不碰 Tk，便于用几组边界值直接测试；屏幕范围与尺寸估算单独封装，异常时降级。
+# ---------------------------------------------------------------------------
+
+Placement = Literal["RB", "LB", "RT", "LT"]
+DEFAULT_PLACEMENTS: tuple[Placement, ...] = ("RB", "LB", "RT", "LT")
+
+
+def compute_tooltip_position(
+    cursor: tuple[int, int],
+    size: tuple[int, int],
+    bounds: tuple[int, int, int, int],
+    gap: tuple[int, int] = (0, 0),
+    preferences: Sequence[Placement] = DEFAULT_PLACEMENTS,
+) -> tuple[int, int]:
+    """
+    在光标四周找一个能完整放下弹窗的位置，返回窗口左上角坐标。
+
+    - cursor: 光标屏幕坐标 (x, y)
+    - size: 弹窗像素尺寸 (w, h)
+    - bounds: 虚拟桌面范围 (left, top, right, bottom)，跨屏时允许负坐标
+    - gap: 弹窗与光标的间距 (x, y)，正值为隔开；贴左侧/上方时反向使用
+    - preferences: 尝试顺序，默认右下→左下→右上→左上
+
+    四个方向都放不下时（例如弹窗比屏幕还大），夹进范围，最多只裁一边。
+    """
+    cx, cy = cursor
+    w, h = max(1, size[0]), max(1, size[1])
+    gx, gy = gap
+    left, top, right, bottom = bounds
+    right, bottom = max(right, left), max(bottom, top)
+
+    candidates = {
+        "RB": (cx + gx, cy + gy),
+        "LB": (cx - gx - w, cy + gy),
+        "RT": (cx + gx, cy - gy - h),
+        "LT": (cx - gx - w, cy - gy - h),
+    }
+    for pref in preferences:
+        if pref not in candidates:
+            continue
+        x, y = candidates[pref]
+        if left <= x and top <= y and x + w <= right and y + h <= bottom:
+            return x, y
+
+    x = min(max(cx + gx, left), max(left, right - w))
+    y = min(max(cy + gy, top), max(top, bottom - h))
+    return x, y
+
+
+def virtual_screen_bounds() -> tuple[int, int, int, int]:
+    """返回覆盖所有显示器的虚拟桌面范围 (left, top, right, bottom)。"""
+    if sys.platform == "win32":
+        try:
+            import ctypes
+
+            metrics = ctypes.windll.user32.GetSystemMetrics
+            left = metrics(76)   # SM_XVIRTUALSCREEN
+            top = metrics(77)    # SM_YVIRTUALSCREEN
+            width = metrics(78)  # SM_CXVIRTUALSCREEN
+            height = metrics(79)  # SM_CYVIRTUALSCREEN
+            if width > 0 and height > 0:
+                return left, top, left + width, top + height
+        except Exception:
+            pass
+    try:
+        size = pyautogui.size()
+        return 0, 0, int(size.width), int(size.height)
+    except Exception:
+        return 0, 0, 1920, 1080
+
+
+def tooltip_pixel_size(w: int, h: int, settings: UiSettings) -> tuple[int, int]:
+    """
+    按配置的字符宽 / 行数估算弹窗像素尺寸，作为定位时的占位大小。
+
+    流式弹窗从一行长到上限，定位时直接按上限预留，避免它边长大边挪位置。
+    字体测量拿不到时退回粗略估值，只影响贴边精度，不影响弹窗内容。
+    """
+    char_w, line_h = 8, 18
+    try:
+        font = tkinter.font.Font(
+            root=_tk_root,
+            family=settings.font_family,
+            size=settings.font_size,
+        )
+        char_w = max(1, font.measure("0"))
+        line_h = max(1, font.metrics("linespace"))
+    except Exception:
+        pass
+    # Text 的 padx/pady 与高亮边框各占几个像素
+    return char_w * w + 24, line_h * h + 20
+
+
+def tooltip_position(
+    w: int, h: int, settings: UiSettings, cursor: tuple[int, int] | None = None
+) -> tuple[int, int]:
+    """综合光标、弹窗尺寸和屏幕范围，算出弹窗最终左上角坐标。"""
+    if cursor is None:
+        cursor = tuple(pyautogui.position())
+    return compute_tooltip_position(
+        cursor,
+        tooltip_pixel_size(w, h, settings),
+        virtual_screen_bounds(),
+        (settings.offset_x, settings.offset_y),
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -234,8 +346,9 @@ def create_tooltip_window(
     x: int, y: int, w: int, h: int, settings: UiSettings, tk=tkinter, master=None
 ) -> tuple:
     """
-    在鼠标位置创建无边框置顶弹窗
+    在指定屏幕坐标创建无边框置顶弹窗
 
+    x/y 是最终左上角坐标，由 tooltip_position 算好传入；本函数不再叠加偏移。
     返回 (root, text_area)，须在 Tk 线程中调用。master 给定时创建该根窗口的
     Toplevel；不给定时退回独立的 Tk 根窗口（供测试注入假 tkinter 使用）。
     """
@@ -243,7 +356,7 @@ def create_tooltip_window(
     root.overrideredirect(True)
     root.attributes('-topmost', True)
     root.configure(bg=settings.background_color)
-    root.geometry(f"+{x + settings.offset_x}+{y + settings.offset_y}")
+    root.geometry(f"+{x}+{y}")
 
     # 边框与选中高亮都从主题色推导，浅色/深色背景都能自动适配
     border = _blend_color(settings.background_color, settings.text_color, 0.3)
@@ -596,14 +709,14 @@ def show_tooltip(
     def update_or_create():
         global _TOOLTIP_ROOT, _TOOLTIP_TEXT, _TOOLTIP_CLEANUP
 
-        x, y = pyautogui.position()
+        x, y = tooltip_position(w, h, settings)
 
         if _TOOLTIP_TEXT and _TOOLTIP_ROOT and _TOOLTIP_ROOT.winfo_exists():
             # 复用已有窗口：移动位置、更新文本、重绑关闭方式
             root, text_area = _TOOLTIP_ROOT, _TOOLTIP_TEXT
             if _TOOLTIP_CLEANUP:
                 _TOOLTIP_CLEANUP()
-            root.geometry(f"+{x + settings.offset_x}+{y + settings.offset_y}")
+            root.geometry(f"+{x}+{y}")
             text_area.config(width=w)
             text_area.delete(1.0, tkinter.END)
             # 窗口映射后才能按当前字体宽度折行
@@ -690,7 +803,7 @@ def show_streaming_tooltip(
     def create_and_run():
         global _TOOLTIP_ROOT, _TOOLTIP_TEXT, _TOOLTIP_CLEANUP
 
-        x, y = pyautogui.position()
+        x, y = tooltip_position(w, h, settings)
 
         if _TOOLTIP_ROOT and _TOOLTIP_TEXT and _TOOLTIP_ROOT.winfo_exists():
             # 复用已有窗口：清空内容、重绑关闭方式
@@ -698,7 +811,7 @@ def show_streaming_tooltip(
             root, text_area = _TOOLTIP_ROOT, _TOOLTIP_TEXT
             if _TOOLTIP_CLEANUP:
                 _TOOLTIP_CLEANUP()
-            root.geometry(f"+{x + settings.offset_x}+{y + settings.offset_y}")
+            root.geometry(f"+{x}+{y}")
             text_area.config(width=w, height=1)
             text_area.delete("1.0", tkinter.END)
             _TOOLTIP_CLEANUP = attach_close_handlers(root, safe_destroy, "persistent", settings)

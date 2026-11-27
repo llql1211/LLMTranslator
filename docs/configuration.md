@@ -55,7 +55,7 @@ pixi run config set-key paratera          # 省略值时从标准输入读取，
 | `tooltip_text_color_light` | 主题模式下浅色弹窗文字 | `#000000` |
 | `tooltip_background_color_dark` | 深色弹窗背景 | `#2B2B2B` |
 | `tooltip_text_color_dark` | 深色弹窗文字 | `#EAEAEA` |
-| `tooltip_offset_x` / `tooltip_offset_y` | 弹窗相对鼠标的偏移（像素） | `20` / `20` |
+| `tooltip_offset_x` / `tooltip_offset_y` | 弹窗与鼠标的间距（像素）；屏幕放不下时会自动换到鼠标另一侧 | `20` / `20` |
 | `tooltip_result_max_width` | 结果弹窗宽度（字符数） | `36` |
 | `tooltip_result_max_height` | 结果弹窗高度（行数），超出后内部滚动 | `12` |
 | `tooltip_duration_ms` | 错误提示弹窗自动关闭时间（毫秒） | `1500` |
