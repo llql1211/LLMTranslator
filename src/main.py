@@ -344,8 +344,8 @@ def main() -> None:
 
 
 if __name__ == "__main__":
-    # 启动提示框（守护线程，程序退出时自动销毁）
-    threading.Thread(target=show_startup_hint, daemon=True).start()
+    # 提示框由 ui 模块内唯一的 Tk 线程创建，这里只投递建窗任务
+    show_startup_hint()
 
     # 仅一次，输出提示信息
     info("等待快捷键...")

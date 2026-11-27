@@ -19,6 +19,102 @@ from logger import error, info, warn
 STREAM_POLL_MS = 50
 
 
+# ---------------------------------------------------------------------------
+# 单线程 Tk 运行时
+#
+# Tcl 解释器与创建它的线程绑定：Tk 对象若在别的线程里销毁或回收，_tkinter 会
+# 用 Tcl_AsyncDelete 跨线程删除解释器，触发
+# "Tcl_AsyncDelete: async handler deleted by the wrong thread" 并直接终止进程。
+# 这里整个进程只在一个常驻线程里创建一个 Tk 根窗口，提示框与译文弹窗都是它的
+# Toplevel；其它线程只能通过线程安全队列把操作投递进来，由该线程统一执行。
+# ---------------------------------------------------------------------------
+
+_TK_TICK_MS = 10
+
+_tk_root = None
+_tk_error: Exception | None = None
+_tk_tasks: queue.Queue[Callable[[], object]] = queue.Queue()
+_tk_ready = threading.Event()
+_tk_start_lock = threading.Lock()
+
+
+def _tk_pump() -> None:
+    """在 Tk 线程里消费其它线程投递过来的任务"""
+    while True:
+        try:
+            task = _tk_tasks.get_nowait()
+        except queue.Empty:
+            break
+        try:
+            task()
+        except Exception as exc:
+            # 单个任务失败不能拖垮事件循环，否则后续提示框会全部失效
+            error(f"UI 任务执行失败：{exc}")
+    if _tk_root is not None:
+        _tk_root.after(_TK_TICK_MS, _tk_pump)
+
+
+def _tk_mainloop() -> None:
+    """Tk 线程入口：创建唯一的根窗口并常驻运行事件循环"""
+    global _tk_root, _tk_error
+    try:
+        root = tkinter.Tk()
+        root.withdraw()  # 根窗口只作容器，真正显示出来的都是 Toplevel
+        _tk_root = root
+        root.after(_TK_TICK_MS, _tk_pump)
+        _tk_ready.set()
+        root.mainloop()
+    except Exception as exc:
+        _tk_error = exc
+        _tk_ready.set()
+        error(f"UI 线程启动失败：{exc}")
+
+
+def _ensure_tk_thread() -> None:
+    """确保 Tk 线程已启动；幂等，多线程同时调用也只会创建一个"""
+    if _tk_ready.is_set():
+        return
+    with _tk_start_lock:
+        if _tk_ready.is_set():
+            return
+        threading.Thread(target=_tk_mainloop, name="LLMTranslator-UI", daemon=True).start()
+        _tk_ready.wait(timeout=5)
+
+
+def run_in_tk(task: Callable[[], object], wait: bool = False) -> object | None:
+    """
+    把任务投递到唯一的 Tk 线程执行。
+
+    wait=True 阻塞到任务完成，并把任务里的异常抛回调用方；wait=False 立即返回。
+    """
+    _ensure_tk_thread()
+    if _tk_error is not None:
+        if wait:
+            raise _tk_error
+        return None
+    if not wait:
+        _tk_tasks.put(task)
+        return None
+
+    done = threading.Event()
+    box: dict[str, object] = {}
+
+    def wrapped() -> None:
+        try:
+            box["value"] = task()
+        except Exception as exc:
+            box["error"] = exc
+        finally:
+            done.set()
+
+    _tk_tasks.put(wrapped)
+    if not done.wait(timeout=5):
+        raise RuntimeError("UI 线程无响应")
+    if "error" in box:
+        raise box["error"]  # type: ignore[misc]
+    return box.get("value")
+
+
 def _blend_color(base: str, other: str, ratio: float) -> str:
     """把两种 #RRGGBB 颜色按比例混合，ratio 为 other 所占份额"""
     try:
@@ -127,20 +223,23 @@ def _apply_hint_message(msg: str) -> None:
 
 def set_hint_message(msg: str) -> None:
     """线程安全地更新右上角常驻提示框的文本与状态配色"""
-    root = _HINT_ROOT
-    if root and root.winfo_exists():
-        root.after(0, lambda: _apply_hint_message(msg))
+    def apply() -> None:
+        if _HINT_ROOT and _HINT_ROOT.winfo_exists():
+            _apply_hint_message(msg)
+
+    run_in_tk(apply)
 
 
 def create_tooltip_window(
-    x: int, y: int, w: int, h: int, settings: UiSettings, tk=tkinter
+    x: int, y: int, w: int, h: int, settings: UiSettings, tk=tkinter, master=None
 ) -> tuple:
     """
     在鼠标位置创建无边框置顶弹窗
 
-    返回 (root, text_area)，须在随后运行该 root 的 mainloop 的线程中调用
+    返回 (root, text_area)，须在 Tk 线程中调用。master 给定时创建该根窗口的
+    Toplevel；不给定时退回独立的 Tk 根窗口（供测试注入假 tkinter 使用）。
     """
-    root = tk.Tk()
+    root = tk.Toplevel(master) if master is not None else tk.Tk()
     root.overrideredirect(True)
     root.attributes('-topmost', True)
     root.configure(bg=settings.background_color)
@@ -203,18 +302,28 @@ def attach_close_handlers(
         holder["listener"] = None
 
     def on_click(x, y, _, pressed):
-        """全局鼠标点击回调——点击外部关闭弹窗"""
+        """全局鼠标点击回调——点击外部关闭弹窗
+
+        这个回调跑在鼠标监听线程里，不能碰 Tk 对象；把几何判断与关闭都
+        投递到 Tk 线程执行，否则同样会触发跨线程访问 Tcl 解释器。
+        """
         if not pressed:
             return
-        try:
-            x1 = root.winfo_rootx()
-            y1 = root.winfo_rooty()
-            x2 = x1 + root.winfo_width()
-            y2 = y1 + root.winfo_height()
-            if not (x1 <= x <= x2 and y1 <= y <= y2):
-                root.after(0, on_close)
-        except tkinter.TclError:
-            pass
+
+        def check_and_close():
+            try:
+                if not root.winfo_exists():
+                    return
+                x1 = root.winfo_rootx()
+                y1 = root.winfo_rooty()
+                x2 = x1 + root.winfo_width()
+                y2 = y1 + root.winfo_height()
+                if not (x1 <= x <= x2 and y1 <= y <= y2):
+                    on_close()
+            except tkinter.TclError:
+                pass
+
+        run_in_tk(check_and_close)
 
     def start_listener():
         stop_listener()
@@ -503,19 +612,17 @@ def show_tooltip(
             root.lift()
             return
 
-        # 首次创建窗口
-        root, text_area = create_tooltip_window(x, y, w, h, settings)
+        # 首次创建窗口：挂在唯一的 Tk 根窗口下，不新建 Tcl 解释器
+        root, text_area = create_tooltip_window(x, y, w, h, settings, master=_tk_root)
         root.after(0, lambda: _apply_folded_text(text_area, text, w, h))
 
         _TOOLTIP_ROOT = root
         _TOOLTIP_TEXT = text_area
         _TOOLTIP_CLEANUP = attach_close_handlers(root, safe_destroy, mode, settings)
+        # 事件循环由 Tk 线程常驻运行，这里不能也不必再开 mainloop
 
-        root.mainloop()
-
-    # 使用线程避免阻塞
-    thread = threading.Thread(target=update_or_create, daemon=True)
-    thread.start()
+    # 所有 Tk 操作都投递到唯一的 Tk 线程，避免跨线程销毁解释器
+    run_in_tk(update_or_create)
 
 
 def show_streaming_tooltip(
@@ -600,17 +707,17 @@ def show_streaming_tooltip(
             root.after(0, poll)
             return
 
-        root, text_area = create_tooltip_window(x, y, w, 1, settings)
+        root, text_area = create_tooltip_window(x, y, w, 1, settings, master=_tk_root)
         _TOOLTIP_ROOT = root
         _TOOLTIP_TEXT = text_area
         _TOOLTIP_CLEANUP = attach_close_handlers(root, safe_destroy, "persistent", settings)
 
         window_ready.set()
-        # 放到 mainloop 里执行，确保第一次测量时窗口已经完成布局
+        # 放到事件循环里执行，确保第一次测量时窗口已经完成布局
         root.after(0, poll)
-        root.mainloop()
+        # 事件循环由 Tk 线程常驻运行，这里不能也不必再开 mainloop
 
-    threading.Thread(target=create_and_run, daemon=True).start()
+    run_in_tk(create_and_run)
     # 等窗口就绪，避免失败时与随后的 show_tooltip 争夺全局窗口
     window_ready.wait(timeout=5)
 
@@ -650,59 +757,63 @@ def show_startup_hint(theme: str = "light") -> None:
     左侧的强调条会随状态变色：绿色等待、蓝色翻译中、红色出错、灰色退出；
     浅色模式为白底深字，深色模式为深色底浅色字
     """
-    global _HINT_ROOT, _HINT_LABEL, _HINT_ACCENT, _HINT_THEME
+    def build() -> None:
+        global _HINT_ROOT, _HINT_LABEL, _HINT_ACCENT, _HINT_THEME
 
-    _HINT_THEME = theme if theme in _HINT_STYLES else "light"
-    bg, fg, accent_color = _hint_style("等待快捷键...", _HINT_THEME)
+        _HINT_THEME = theme if theme in _HINT_STYLES else "light"
+        bg, fg, accent_color = _hint_style("等待快捷键...", _HINT_THEME)
 
-    root = tkinter.Tk()
-    root.overrideredirect(True)
-    root.attributes('-topmost', True)
-    root.attributes('-alpha', 0.85)
-    root.configure(bg=bg)
+        # 挂在唯一的 Tk 根窗口下，不在调用线程里新建 Tcl 解释器
+        root = tkinter.Toplevel(_tk_root)
+        root.overrideredirect(True)
+        root.attributes('-topmost', True)
+        root.attributes('-alpha', 0.85)
+        root.configure(bg=bg)
 
-    root.update_idletasks()
-    screen_width = root.winfo_screenwidth()
+        root.update_idletasks()
+        screen_width = root.winfo_screenwidth()
 
-    accent = tkinter.Frame(root, bg=accent_color, width=4)
-    accent.pack(side="left", fill="y", padx=(8, 0), pady=8)
+        accent = tkinter.Frame(root, bg=accent_color, width=4)
+        accent.pack(side="left", fill="y", padx=(8, 0), pady=8)
 
-    label = tkinter.Label(
-        root,
-        text="等待快捷键...",
-        font=("Microsoft YaHei", 11, "bold"),
-        bg=bg,
-        fg=fg,
-        width=16,
-        anchor="center",
-        padx=8,
-        pady=9,
-    )
-    label.pack(side="left", padx=(8, 10))
-    root.update_idletasks()
+        label = tkinter.Label(
+            root,
+            text="等待快捷键...",
+            font=("Microsoft YaHei", 11, "bold"),
+            bg=bg,
+            fg=fg,
+            width=16,
+            anchor="center",
+            padx=8,
+            pady=9,
+        )
+        label.pack(side="left", padx=(8, 10))
+        root.update_idletasks()
 
-    # 固定窗口宽度，不让文本变化导致窗口伸缩
-    win_w = root.winfo_reqwidth()
+        # 固定窗口宽度，不让文本变化导致窗口伸缩
+        win_w = root.winfo_reqwidth()
 
-    # 赋值到全局，供 set_hint_message() 使用
-    _HINT_ROOT = root
-    _HINT_LABEL = label
-    _HINT_ACCENT = accent
+        # 赋值到全局，供 set_hint_message() 使用
+        _HINT_ROOT = root
+        _HINT_LABEL = label
+        _HINT_ACCENT = accent
 
-    # 拖动功能：强调条与文字区域都可以拖动
-    drag_data = {"x": 0, "y": 0}
+        # 拖动功能：强调条与文字区域都可以拖动
+        drag_data = {"x": 0, "y": 0}
 
-    def on_mouse_down(event):
-        drag_data["x"] = event.x_root - root.winfo_x()
-        drag_data["y"] = event.y_root - root.winfo_y()
+        def on_mouse_down(event):
+            drag_data["x"] = event.x_root - root.winfo_x()
+            drag_data["y"] = event.y_root - root.winfo_y()
 
-    def on_mouse_move(event):
-        root.geometry(f"+{event.x_root - drag_data['x']}+{event.y_root - drag_data['y']}")
+        def on_mouse_move(event):
+            root.geometry(f"+{event.x_root - drag_data['x']}+{event.y_root - drag_data['y']}")
 
-    for widget in (label, accent):
-        widget.bind("<Button-1>", on_mouse_down)
-        widget.bind("<B1-Motion>", on_mouse_move)
+        for widget in (label, accent):
+            widget.bind("<Button-1>", on_mouse_down)
+            widget.bind("<B1-Motion>", on_mouse_move)
 
-    # 放在屏幕右上角
-    root.geometry(f"+{screen_width - win_w - 250}+{30}")
-    root.mainloop()
+        # 放在屏幕右上角
+        root.geometry(f"+{screen_width - win_w - 250}+{30}")
+        # 事件循环由 Tk 线程常驻运行，这里不能也不必再开 mainloop
+
+    run_in_tk(build, wait=True)
