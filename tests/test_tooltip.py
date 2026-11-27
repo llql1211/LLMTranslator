@@ -97,6 +97,7 @@ class FakeTkinter:
 
     WORD = "word"
     CHAR = "char"
+    NONE = "none"
     FLAT = "flat"
     BOTH = "both"
 
@@ -165,11 +166,11 @@ def test_window_size_comes_from_arguments(app, monkeypatch):
     assert fake.text.kwargs["height"] == 8
 
 
-def test_window_wraps_by_char_to_avoid_reflow(app, monkeypatch):
-    """WORD 折行会在标点处重排整段中日韩文字，CHAR 才能只追加不回流"""
+def test_window_disables_tk_wrapping(app, monkeypatch):
+    """折行交给 TooltipFolder，Tk 自带折行会回流或拆英文单词"""
     fake = create_window(app, monkeypatch)
 
-    assert fake.text.kwargs["wrap"] == "char"
+    assert fake.text.kwargs["wrap"] == "none"
 
 
 def test_window_is_positioned_by_mouse_plus_offsets(app, monkeypatch):
@@ -288,9 +289,10 @@ def test_fit_height_returns_display_lines(app):
 def test_stream_refresh_appends_only_new_suffix():
     """流式刷新只追加新增部分，不整段删光重插（否则滚动位置会被重置）"""
     area = FakeStreamText()
+    layout = ui.TooltipLayout(area)
 
-    current = ui.refresh_stream_text(area, "", "你好", 30, 8)
-    ui.refresh_stream_text(area, current, "你好，世界", 30, 8)
+    ui.refresh_stream_text(area, layout, "你好", 30, 8)
+    ui.refresh_stream_text(area, layout, "你好，世界", 30, 8)
 
     assert area.value == "你好，世界"
     assert area.deleted_at == []
@@ -300,9 +302,10 @@ def test_stream_refresh_appends_only_new_suffix():
 def test_stream_refresh_only_rewrites_diverged_tail():
     """公共前缀之后的内容变化时，只重写变化的那一段"""
     area = FakeStreamText()
+    layout = ui.TooltipLayout(area)
 
-    current = ui.refresh_stream_text(area, "", "hello X", 30, 8)
-    ui.refresh_stream_text(area, current, "hello world", 30, 8)
+    ui.refresh_stream_text(area, layout, "hello X", 30, 8)
+    ui.refresh_stream_text(area, layout, "hello world", 30, 8)
 
     assert area.value == "hello world"
     assert area.deleted_at == [6]  # 公共前缀 "hello " 之后被重写
@@ -312,8 +315,9 @@ def test_stream_refresh_only_rewrites_diverged_tail():
 def test_stream_refresh_never_scrolls_while_content_fits():
     """内容放得下时不调 see——每帧都调会因末尾隐式换行产生像素级闪烁"""
     area = FakeStreamText(display_lines=5, at_bottom=True)
+    layout = ui.TooltipLayout(area)
 
-    ui.refresh_stream_text(area, "", "abc", 30, 8)
+    ui.refresh_stream_text(area, layout, "abc", 30, 8)
 
     assert area.saw_end is False
 
@@ -323,11 +327,56 @@ def test_stream_refresh_follows_only_when_overflowing_at_bottom():
     at_bottom = FakeStreamText(display_lines=12, at_bottom=True)
     scrolled_up = FakeStreamText(display_lines=12, at_bottom=False)
 
-    ui.refresh_stream_text(at_bottom, "", "abc", 30, 8)
-    ui.refresh_stream_text(scrolled_up, "", "abc", 30, 8)
+    ui.refresh_stream_text(at_bottom, ui.TooltipLayout(at_bottom), "abc", 30, 8)
+    ui.refresh_stream_text(scrolled_up, ui.TooltipLayout(scrolled_up), "abc", 30, 8)
 
     assert at_bottom.saw_end is True
     assert scrolled_up.saw_end is False
+
+
+# ===== TooltipFolder：自己折行 =====
+
+
+def test_folder_breaks_cjk_per_char_and_freezes_committed_lines():
+    """中文按字断行，已提交的行不因后续字符改变"""
+    folder = ui.TooltipFolder(lambda s: len(s) * 10, 40)
+
+    folder.feed("一二三四")
+    before = folder.text
+    folder.feed("五")
+
+    assert folder.lines == ["一二三四"]
+    assert folder.text == before + "\n五"
+
+
+def test_folder_keeps_latin_word_whole():
+    """英文单词作为整体换行，不从中间拆开"""
+    folder = ui.TooltipFolder(lambda s: len(s) * 10, 60)
+
+    folder.feed("abc defgh")
+
+    assert folder.lines == ["abc "]
+    assert folder.text == "abc \ndefgh"
+
+
+def test_folder_keeps_mixed_latin_word_whole():
+    """中英混排时英文单词同样不拆"""
+    folder = ui.TooltipFolder(lambda s: len(s) * 10, 50)
+
+    folder.feed("翻译viewport")
+
+    assert folder.lines == ["翻译"]
+    assert folder.text == "翻译\nviewport"
+
+
+def test_folder_respects_explicit_newlines():
+    """原文里的换行仍然生效"""
+    folder = ui.TooltipFolder(lambda s: len(s) * 10, 100)
+
+    folder.feed("第一段\n第二段")
+
+    assert folder.lines == ["第一段"]
+    assert folder.text == "第一段\n第二段"
 
 
 def test_is_at_bottom_defaults_to_true_without_scroll_info():

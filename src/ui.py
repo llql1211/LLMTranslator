@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from typing import Literal
 
 import tkinter
+import tkinter.font
 
 import pyautogui
 from pynput import mouse
@@ -151,9 +152,8 @@ def create_tooltip_window(
 
     text_area = tk.Text(
         root,
-        # 按字符折行：WORD 模式遇到标点会重新折整段中日韩文字，
-        # 让已经显示的字符突然跳到下一行；CHAR 只在末尾追加，不会回流
-        wrap=tk.CHAR,
+        # 折行由 TooltipFolder 自己算并写成硬换行，交给 Tk 会回流或拆英文单词
+        wrap=tk.NONE,
         font=(settings.font_family, settings.font_size),
         width=w,
         height=h,
@@ -323,21 +323,134 @@ def sync_stream_text(text_area, current: str, display: str) -> str:
     return display
 
 
-def refresh_stream_text(text_area, current: str, display: str, w: int, h: int) -> str:
+def _is_word_char(ch: str) -> bool:
+    """英文字母与数字算作单词的一部分，换行时不拆开"""
+    return ("a" <= ch <= "z") or ("A" <= ch <= "Z") or ("0" <= ch <= "9")
+
+
+class TooltipFolder:
     """
-    刷新一帧流式译文：增量写文本、伸展高度，并仅在用户原本停在底部时跟随
+    增量折行：已提交的行冻结，英文单词作为整体换行，中日韩字符按单字断行
+
+    每行按控件当前字体的像素宽度计算，避免 Tk 自带折行的两种问题：WORD 会
+    在标点处重排整段中日韩文字，CHAR 会把英文单词从中间拆开。
+    """
+
+    def __init__(self, measure, max_width: int):
+        self._measure = measure
+        self._max_width = max_width
+        self.lines: list[str] = []
+        self._open = ""
+        self._word = ""
+
+    def _fits(self, text: str) -> bool:
+        return self._max_width <= 0 or self._measure(text) <= self._max_width
+
+    def _commit(self) -> None:
+        self.lines.append(self._open)
+        self._open = ""
+
+    def _place(self, chunk: str) -> None:
+        if not chunk:
+            return
+        if self._open and not self._fits(self._open + chunk):
+            self._commit()
+        self._open += chunk
+
+    def feed(self, suffix: str) -> None:
+        """喂入新增文本；只有新内容会改变当前行，已提交的行不再变动"""
+        for ch in suffix:
+            if ch == "\n":
+                if self._word:
+                    self._place(self._word)
+                    self._word = ""
+                self._commit()
+            elif _is_word_char(ch):
+                self._word += ch
+                # 当前行连同这个词放不下时先换行，词本身保持完整；
+                # 词比整行还长时宁可让它超出，也不制造空行
+                if self._open and not self._fits(self._open + self._word):
+                    self._commit()
+            else:
+                if self._word:
+                    self._place(self._word)
+                    self._word = ""
+                self._place(ch)
+
+    @property
+    def text(self) -> str:
+        """写入控件的文本：硬换行即已冻结的行边界"""
+        return "\n".join(self.lines + [self._open + self._word])
+
+
+def _widget_measure(text_area) -> tuple[Callable, int]:
+    """取当前字体的像素测量函数与可用宽度；拿不到时用字符数兜底"""
+    try:
+        font = tkinter.font.Font(root=text_area, font=text_area.cget("font"))
+        measure = font.measure
+    except (AttributeError, TypeError, ValueError, tkinter.TclError):
+        measure = lambda s: len(s) * 8
+    try:
+        padding = int(text_area.cget("padx")) + int(text_area.cget("bd"))
+        max_width = text_area.winfo_width() - 2 * padding
+    except (AttributeError, TypeError, ValueError, tkinter.TclError):
+        max_width = 0
+    return measure, max_width
+
+
+class TooltipLayout:
+    """维护一份流式译文的折行状态与写入控件后的文本"""
+
+    def __init__(self, text_area):
+        self.area = text_area
+        self.folder = TooltipFolder(*_widget_measure(text_area))
+        self.logical = ""
+        self.widget_text = ""
+
+    def update(self, display: str) -> int:
+        """写入新一帧文本，返回文本占用的行数"""
+        prefix = _common_prefix_len(self.logical, display)
+        if prefix < len(self.logical):
+            # 前文变化极少见；此时只能从头重折，无法保留旧行
+            self.folder = TooltipFolder(*_widget_measure(self.area))
+            prefix = 0
+        self.folder.feed(display[prefix:])
+        self.logical = display
+        text = self.folder.text
+        sync_stream_text(self.area, self.widget_text, text)
+        self.widget_text = text
+        return len(self.folder.lines) + 1
+
+
+def refresh_stream_text(text_area, layout: TooltipLayout, display: str, w: int, h: int) -> int:
+    """
+    刷新一帧流式译文：折行、伸展高度，并仅在用户原本停在底部时跟随
 
     先记录滚动位置再改文本：只有用户没主动滚上去看别处，才把视口拉到最新一行。
-    返回写入后的文本，供下一帧比较。
+    返回实际行数。
     """
     follow = is_at_bottom(text_area)
-    updated = sync_stream_text(text_area, current, display)
-    lines = fit_tooltip_height(text_area, display, w, h)
+    lines = layout.update(display)
+    visible = fit_tooltip_height(text_area, layout.widget_text, w, h)
     # 只有内容真的超出可视区才滚动。此前每帧都调用 see(END)，即使行数没变：
     # Tk 会为末尾隐式换行多滚几个像素，下一帧布局重算又弹回，形成轻微闪烁。
-    if follow and lines > h:
+    if follow and visible > h:
         text_area.see(tkinter.END)
-    return updated
+    return lines
+
+
+def _apply_folded_text(text_area, text: str, w: int, h: int) -> None:
+    """按当前字体折行后写入控件，再按折好的行数伸展高度"""
+    folder = TooltipFolder(*_widget_measure(text_area))
+    folder.feed(text)
+    folded = folder.text
+    try:
+        text_area.delete("1.0", tkinter.END)
+        text_area.insert(tkinter.END, folded)
+    except tkinter.TclError:
+        # 延迟回调执行时窗口可能已被关掉
+        return
+    fit_tooltip_height(text_area, folded, w, h)
 
 
 def show_tooltip(
@@ -384,17 +497,15 @@ def show_tooltip(
             root.geometry(f"+{x + settings.offset_x}+{y + settings.offset_y}")
             text_area.config(width=w)
             text_area.delete(1.0, tkinter.END)
-            text_area.insert(tkinter.END, text)
-            # 窗口映射后再按真实折行数伸展
-            root.after(0, lambda: fit_tooltip_height(text_area, text, w, h))
+            # 窗口映射后才能按当前字体宽度折行
+            root.after(0, lambda: _apply_folded_text(text_area, text, w, h))
             _TOOLTIP_CLEANUP = attach_close_handlers(root, safe_destroy, mode, settings)
             root.lift()
             return
 
         # 首次创建窗口
         root, text_area = create_tooltip_window(x, y, w, h, settings)
-        text_area.insert(tkinter.END, text)
-        root.after(0, lambda: fit_tooltip_height(text_area, text, w, h))
+        root.after(0, lambda: _apply_folded_text(text_area, text, w, h))
 
         _TOOLTIP_ROOT = root
         _TOOLTIP_TEXT = text_area
@@ -450,11 +561,11 @@ def show_streaming_tooltip(
             except queue.Empty:
                 return latest
 
-    rendered = ""
+    layout: TooltipLayout | None = None
 
     def poll():
         """在 Tk 线程内刷新弹窗"""
-        nonlocal rendered
+        nonlocal layout
         root, text_area = _TOOLTIP_ROOT, _TOOLTIP_TEXT
         if not root or not text_area or not root.winfo_exists():
             return
@@ -462,7 +573,9 @@ def show_streaming_tooltip(
         latest = drain()
         if latest is not None:
             display = normalize_result(latest)
-            rendered = refresh_stream_text(text_area, rendered, display, w, h)
+            if layout is None:
+                layout = TooltipLayout(text_area)
+            refresh_stream_text(text_area, layout, display, w, h)
 
         if not finished.is_set():
             root.after(STREAM_POLL_MS, poll)
