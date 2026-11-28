@@ -25,6 +25,15 @@ _output: TextIO | None = None
 _lock = threading.Lock()
 
 
+# 线程局部的日志前缀：每轮翻译在自己的线程里打上轮次，并发时可一眼分辨归属
+_log_context = threading.local()
+
+
+def set_context(tag: str | None) -> None:
+    """设置当前线程的日志前缀（如「#3」）；传 None 清除"""
+    _log_context.tag = tag
+
+
 def configure(level: str = "INFO", stream: TextIO | None = None) -> None:
     """
     调整日志级别与输出流
@@ -45,8 +54,10 @@ def _write(level: str, message: str) -> None:
         return
     stream = _output or sys.stdout
     stamp = datetime.now().strftime("%H:%M:%S")
+    tag = getattr(_log_context, "tag", None)
+    prefix = f"[{tag}] " if tag else ""
     with _lock:
-        print(f"[{stamp}] [{level:<5}] {message}", file=stream)
+        print(f"[{stamp}] [{level:<5}] {prefix}{message}", file=stream)
 
 
 def debug(message: str) -> None:

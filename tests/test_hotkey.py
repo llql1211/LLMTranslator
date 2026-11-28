@@ -184,3 +184,44 @@ def test_old_default_hotkey_no_longer_works(make_app, build_config, monkeypatch)
     app.on_press(KeyCode.from_vk(ord("E")))
 
     assert started == []
+
+
+# ===== 去抖：按住不连发、短时二次触发忽略 =====
+
+
+def test_held_hotkey_fires_only_once(app, spawn, reset_mods):
+    """pynput 的按键重复不应让同一次按住触发多次翻译"""
+    app.on_press(Key.ctrl)
+    app.on_press(Key.shift)
+    key = KeyCode.from_vk(ord("E"))
+    app.on_press(key)
+    app.on_press(key)
+    app.on_press(key)
+
+    assert spawn == [app.on_activate]
+
+
+def test_debounce_window_and_release(app, spawn, reset_mods, monkeypatch):
+    """松开后仍需等过去抖窗口；窗口过后可以再次触发"""
+    clock = {"now": 100.0}
+    monkeypatch.setattr(
+        app,
+        "time",
+        SimpleNamespace(monotonic=lambda: clock["now"], sleep=lambda _s: None),
+    )
+    app.on_press(Key.ctrl)
+    app.on_press(Key.shift)
+    key = KeyCode.from_vk(ord("E"))
+
+    app.on_press(key)
+    assert spawn == [app.on_activate]
+
+    app.on_release(key)
+    clock["now"] = 100.1
+    app.on_press(key)
+    assert spawn == [app.on_activate]
+
+    app.on_release(key)
+    clock["now"] = 100.4
+    app.on_press(key)
+    assert spawn == [app.on_activate, app.on_activate]

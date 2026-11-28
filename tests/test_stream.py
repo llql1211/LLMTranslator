@@ -292,3 +292,91 @@ def test_partial_result_survives_mid_stream_error(app, stream_post, monkeypatch)
             received.append(chunk)
 
     assert received == ["你"]
+
+
+# ===== 取消：关闭响应让阻塞中的读立刻返回 =====
+
+
+def test_cancel_closes_response_and_stops_stream(app, stream_post, monkeypatch):
+    """外部取消后连接立即关闭，后续分块不再产出"""
+    monkeypatch.setattr(app, "API_KEY", "")
+    response = FakeStreamResponse(ndjson({"response": "你"}, {"response": "好"}))
+    stream_post.response = response
+
+    handle = app.CancelHandle()
+    chunks = app.translate_stream("hello", cancel=handle)
+    assert next(chunks) == "你"
+
+    handle.cancel()
+
+    assert response.closed is True
+    assert handle.cancelled is True
+    assert list(chunks) == []
+
+
+def test_cancel_before_response_arrives_skips_request(app, stream_post):
+    """取消先于建连到达时，连请求都不该发出"""
+    handle = app.CancelHandle()
+    handle.cancel()
+
+    chunks = app.translate_stream("hello", cancel=handle)
+
+    assert list(chunks) == []
+    assert stream_post.calls == []
+
+
+def test_oneshot_cancel_before_request_skips_request(app, monkeypatch):
+    """一次性翻译同样尊重已取消的句柄，且不会发出请求"""
+    calls = []
+
+    def fake_post(*_args, **_kwargs):
+        calls.append(_args)
+        return FakeStreamResponse()
+
+    monkeypatch.setattr(app, "requests", SimpleNamespace(post=fake_post))
+    handle = app.CancelHandle()
+    handle.cancel()
+
+    assert app.translate_with_llm("hello", cancel=handle) == ""
+    assert calls == []
+
+
+def test_cancelled_oneshot_does_not_pollute_error_snapshot(app, monkeypatch):
+    """旧轮被取消后才失败，不能把错误写进新一轮要读的全局快照"""
+    handle = app.CancelHandle()
+
+    class FailingResponse:
+        status_code = 500
+        headers = {}
+
+        def raise_for_status(self):
+            handle.cancel()
+            raise RuntimeError("连接中断")
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(app, "requests", SimpleNamespace(post=lambda *_a, **_k: FailingResponse()))
+    app.api.clear_error()
+
+    assert app.translate_with_llm("hello", cancel=handle) == ""
+    assert app.api.last_error() is None
+
+
+def test_cancelled_stream_does_not_overwrite_usage(app, stream_post, monkeypatch):
+    """旧轮取消后迟到的 finally 不能覆盖新一轮的 token 统计"""
+    monkeypatch.setattr(app, "API_KEY", "")
+    stream_post.response = FakeStreamResponse(ndjson({"response": "你", "eval_count": 3}))
+
+    handle = app.CancelHandle()
+    chunks = app.translate_stream("hello", cancel=handle)
+    assert next(chunks) == "你"
+
+    # 生成器启动时的重置已做完，此时放哨兵，专门验证取消后的 finally 不覆盖它
+    sentinel = app.api.Usage(prompt_tokens=9, completion_tokens=9, total_tokens=9)
+    monkeypatch.setattr(app.api, "_last_usage", sentinel)
+
+    handle.cancel()
+    list(chunks)
+
+    assert app.api.last_usage() is sentinel

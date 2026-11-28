@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import threading
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from typing import Any
@@ -101,6 +102,49 @@ def brief_error() -> str:
     if _last_error is None:
         return "翻译失败"
     return f"翻译失败：{_last_error.kind}"
+
+
+class CancelHandle:
+    """
+    一次翻译的取消句柄。
+
+    - event 让接收循环在分块之间停手
+    - response 让阻塞中的 iter_lines() 立刻返回，不必等下一个 token
+
+    cancel() 可在任意线程调用；attach() 时若取消已先到，也会马上关掉刚拿到的
+    响应，避免「取消发生在建连之前」的时序漏掉。
+    """
+
+    def __init__(self) -> None:
+        self._event = threading.Event()
+        self._lock = threading.Lock()
+        self._response: Any | None = None
+
+    @property
+    def cancelled(self) -> bool:
+        return self._event.is_set()
+
+    def attach(self, response: Any) -> None:
+        """登记响应；若已被取消则立即关闭"""
+        with self._lock:
+            self._response = response
+        if self._event.is_set():
+            self.close_response()
+
+    def close_response(self) -> None:
+        """关闭登记过的响应；重复关闭是安全的"""
+        with self._lock:
+            response = self._response
+        if response is not None:
+            try:
+                response.close()
+            except Exception:
+                # 连接可能已经断了；取消路径不该再抛异常给调用方
+                pass
+
+    def cancel(self) -> None:
+        self._event.set()
+        self.close_response()
 
 
 @dataclass(frozen=True)
@@ -314,19 +358,32 @@ def parse_openai_stream_line(line: str) -> str | None:
     return text if isinstance(text, str) and text else None
 
 
-def translate_once(text: str, settings: ApiSettings, post: PostFunc = requests.post) -> str:
-    """调用 LLM API 翻译，等全部生成完再返回；报错返回空串"""
+def translate_once(
+    text: str,
+    settings: ApiSettings,
+    post: PostFunc = requests.post,
+    cancel: CancelHandle | None = None,
+) -> str:
+    """调用 LLM API 翻译，等全部生成完再返回；报错或已被取消返回空串"""
     global _last_usage
     clear_error()
     _last_usage = Usage()
+    if cancel is not None and cancel.cancelled:
+        return ""
     url, payload, headers = build_request(text, stream=False, settings=settings)
 
     result_text = ""
     try:
         response = http_post(url, post=post, json=payload, headers=headers, timeout=30)
+        if cancel is not None:
+            cancel.attach(response)
+            if cancel.cancelled:
+                return ""
         response.raise_for_status()
         result = response.json()
-        _last_usage = extract_usage(result, bool(settings.api_key))
+        # 被取消的旧轮不能覆盖新一轮的用量与错误快照
+        if cancel is None or not cancel.cancelled:
+            _last_usage = extract_usage(result, bool(settings.api_key))
         if settings.api_key:
             # OpenAI 格式：response.choices[0].message.content
             result_text = result["choices"][0]["message"]["content"].strip()
@@ -334,35 +391,48 @@ def translate_once(text: str, settings: ApiSettings, post: PostFunc = requests.p
             # Ollama 格式：response
             result_text = result.get("response", "").strip()
     except Exception as e:
-        record_error(e, "翻译请求失败")
+        if cancel is None or not cancel.cancelled:
+            record_error(e, "翻译请求失败")
 
-    if result_text == "" and _last_error is None:
+    if result_text == "" and _last_error is None and (cancel is None or not cancel.cancelled):
         record_error_message("空响应", "模型返回了空内容")
     debug(f"请求完成，返回 {len(result_text)} 个字符")
     return result_text
 
 
 def translate_stream(
-    text: str, settings: ApiSettings, post: PostFunc = requests.post
+    text: str,
+    settings: ApiSettings,
+    post: PostFunc = requests.post,
+    cancel: CancelHandle | None = None,
 ) -> Iterator[str]:
     """
     流式调用 LLM API 翻译，逐块产出增量文本
 
     网络或服务端出错时抛异常，调用方已收到的部分由调用方自己保留
 
-    调用方提前结束迭代（如 break）时，生成器被关闭并断开连接
+    调用方提前结束迭代（如 break）时，生成器被关闭并断开连接。传入 cancel
+    时可在另一线程取消：除设 event 外还会关闭响应，让阻塞中的读立刻返回。
     """
     global _last_usage
     clear_error()
     _last_usage = Usage()
+    if cancel is not None and cancel.cancelled:
+        return
     url, payload, headers = build_request(text, stream=True, settings=settings)
     parse_line = parse_openai_stream_line if settings.api_key else parse_ollama_stream_line
 
     response = http_post(url, post=post, json=payload, headers=headers, timeout=30, stream=True)
+    if cancel is not None:
+        cancel.attach(response)
     latest = Usage()
     try:
+        if cancel is not None and cancel.cancelled:
+            return
         response.raise_for_status()
         for raw_line in response.iter_lines():
+            if cancel is not None and cancel.cancelled:
+                break
             line = raw_line.decode("utf-8", errors="replace").strip()
             if line.removeprefix("data:").strip() == "[DONE]":
                 # OpenAI 兼容格式的结束标记，收到即停止
@@ -374,6 +444,7 @@ def translate_stream(
             if chunk:
                 yield chunk
     finally:
-        # 用户提前关闭弹窗时生成器也会被关闭，这里仍能记下已收到的统计
-        _last_usage = latest
+        # 被取消的旧轮不再写统计，避免覆盖新一轮的用量
+        if cancel is None or not cancel.cancelled:
+            _last_usage = latest
         response.close()

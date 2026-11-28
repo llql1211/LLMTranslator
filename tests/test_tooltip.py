@@ -533,3 +533,28 @@ def test_error_tooltip_keeps_existing_window_size(monkeypatch):
     # 延迟写入执行后只替换文本，不触碰尺寸
     root.after_calls[0][1]()
     assert text.value == "翻译失败"
+
+
+def test_click_on_hint_box_is_not_outside(monkeypatch):
+    """点右上角状态栏不算点译文窗外部，避免拖状态栏时误关弹窗"""
+
+    class HintRoot:
+        def winfo_exists(self):
+            return True
+
+        def winfo_rootx(self):
+            return 1500
+
+        def winfo_rooty(self):
+            return 30
+
+        def winfo_width(self):
+            return 200
+
+        def winfo_height(self):
+            return 40
+
+    monkeypatch.setattr(ui, "_HINT_ROOT", HintRoot())
+
+    assert ui.is_point_in_hint(1550, 50) is True
+    assert ui.is_point_in_hint(100, 100) is False

@@ -13,6 +13,7 @@ import sys
 import threading
 import time
 import tkinter
+from dataclasses import dataclass, field
 
 import pyautogui
 from pynput import keyboard, mouse
@@ -20,7 +21,7 @@ import pyperclip
 import requests
 
 import api, clipboard, credentials, hotkeys, text, ui
-from logger import Timer, error, info, report, shorten, warn
+from logger import Timer, error, info, report, set_context, shorten, warn
 from config import (
     CONFIG_EXAMPLE_PATH,
     CONFIG_PATH_ENV_VAR,
@@ -93,6 +94,7 @@ HINT_WAITING = ui.HINT_WAITING_TEXT
 HINT_BUSY = ui.HINT_BUSY_TEXT
 HINT_NO_SELECTION = ui.HINT_NO_SELECTION_TEXT
 HINT_FAILURE = ui.HINT_FAILURE_TEXT
+HINT_INTERRUPTED = ui.HINT_INTERRUPTED_TEXT
 HINT_ERROR_DURATION = config_data.get("hint_error_duration_ms", DEFAULT_HINT_ERROR_DURATION_MS)
 
 # 开：边翻译边显示；关：等整段翻完再一次性显示
@@ -125,8 +127,24 @@ _matches_key = hotkeys.matches_key
 HOTKEY_TRANSLATE_MODS, HOTKEY_TRANSLATE_KEY = parse_hotkey(HOTKEY_TRANSLATE)
 HOTKEY_QUIT_MODS, HOTKEY_QUIT_KEY = parse_hotkey(HOTKEY_QUIT)
 
-# 当前修饰键按下状态
+# 同一个热键按住时 pynput 会持续发 keydown，按住期间只放行第一次
+HOTKEY_DEBOUNCE_S = 0.25
 _pressed_mods = set()
+_pressed_trigger_keys: dict[str, object] = {}
+_last_trigger_time = 0.0
+
+
+def _fire_once(slot: str, key, action) -> None:
+    """热键去抖：按住不重复、短时间内的二次触发也忽略"""
+    global _last_trigger_time
+    if slot in _pressed_trigger_keys:
+        return
+    now = time.monotonic()
+    if now - _last_trigger_time < HOTKEY_DEBOUNCE_S:
+        return
+    _pressed_trigger_keys[slot] = key
+    _last_trigger_time = now
+    threading.Thread(target=action, daemon=True).start()
 
 
 def on_activate() -> None:
@@ -163,12 +181,12 @@ def on_press(key: keyboard.Key | keyboard.KeyCode | None) -> None:
 
         # 检查翻译热键
         if _matches_key(key, HOTKEY_TRANSLATE_KEY) and _pressed_mods == HOTKEY_TRANSLATE_MODS:
-            threading.Thread(target=on_activate, daemon=True).start()
+            _fire_once("translate", key, on_activate)
             return
 
         # 检查退出热键
         if _matches_key(key, HOTKEY_QUIT_KEY) and _pressed_mods == HOTKEY_QUIT_MODS:
-            threading.Thread(target=on_quit, daemon=True).start()
+            _fire_once("quit", key, on_quit)
             return
 
     except Exception:
@@ -179,6 +197,11 @@ def on_release(key: keyboard.Key | keyboard.KeyCode | None) -> None:
     """键盘释放监听"""
     global _pressed_mods
     try:
+        # 松开触发键后才允许下一次触发，长按时不会连发
+        for slot, pressed_key in list(_pressed_trigger_keys.items()):
+            if pressed_key == key:
+                del _pressed_trigger_keys[slot]
+
         if key in (keyboard.Key.ctrl, keyboard.Key.ctrl_l, keyboard.Key.ctrl_r):
             _pressed_mods.discard("ctrl")
         elif key in (keyboard.Key.shift, keyboard.Key.shift_l, keyboard.Key.shift_r):
@@ -189,6 +212,55 @@ def on_release(key: keyboard.Key | keyboard.KeyCode | None) -> None:
             _pressed_mods.discard("cmd")
     except Exception:
         pass
+
+
+# --------------------------------------------------------------------------
+# 运行代次：热键重入时「后来者覆盖」，旧轮的迟到结果一律丢弃
+#
+# 状态栏、错误快照、token 统计都是全局的，必须保证只有最新一轮有权写它们。
+# 新热键先取消上一轮（含关闭 HTTP 连接），再登记自己；旧轮结束后凭 token
+# 自检，过期就直接返回，不碰 UI 也不读全局快照。
+# --------------------------------------------------------------------------
+
+CancelHandle = api.CancelHandle
+
+
+@dataclass
+class _Run:
+    token: int
+    cancel: CancelHandle = field(default_factory=CancelHandle)
+
+
+_run_lock = threading.Lock()
+_run_seq = 0
+_current_run: _Run | None = None
+
+
+def _begin_run() -> _Run:
+    """登记新一轮；若上一轮还在跑，先取消它。"""
+    global _run_seq, _current_run
+    with _run_lock:
+        previous = _current_run
+        _run_seq += 1
+        run = _Run(token=_run_seq)
+        _current_run = run
+    if previous is not None:
+        info(f"新热键取代 #{previous.token}，取消其请求")
+        previous.cancel.cancel()
+    return run
+
+
+def _is_current(run: _Run) -> bool:
+    with _run_lock:
+        return _current_run is run
+
+
+def _end_run(run: _Run) -> None:
+    """仅当自己仍是最新一轮时清理登记，旧轮不能把新轮注销掉"""
+    global _current_run
+    with _run_lock:
+        if _current_run is run:
+            _current_run = None
 
 
 # --------------------------------------------------------------------------
@@ -242,12 +314,12 @@ def http_post(url: str, **kwargs) -> requests.Response:
     return api.http_post(url, post=requests.post, **kwargs)
 
 
-def translate_with_llm(text_value: str) -> str:
-    return api.translate_once(text_value, _api_settings(), post=requests.post)
+def translate_with_llm(text_value: str, cancel: CancelHandle | None = None) -> str:
+    return api.translate_once(text_value, _api_settings(), post=requests.post, cancel=cancel)
 
 
-def translate_stream(text_value: str):
-    return api.translate_stream(text_value, _api_settings(), post=requests.post)
+def translate_stream(text_value: str, cancel: CancelHandle | None = None):
+    return api.translate_stream(text_value, _api_settings(), post=requests.post, cancel=cancel)
 
 
 # --------------------------------------------------------------------------
@@ -295,6 +367,11 @@ def _show_error_hint() -> None:
     set_hint_message(api.brief_error(), hold_ms=HINT_ERROR_DURATION, reset_to=HINT_WAITING)
 
 
+def _show_interrupt_hint() -> None:
+    """用户关窗导致的中断：短暂提示后回等待，和「翻译失败」区分开"""
+    set_hint_message(HINT_INTERRUPTED, hold_ms=HINT_ERROR_DURATION, reset_to=HINT_WAITING)
+
+
 def _create_tooltip_window(x: int, y: int, w: int, h: int) -> tuple:
     return ui.create_tooltip_window(x, y, w, h, _ui_settings(), tk=tkinter)
 
@@ -307,8 +384,8 @@ def show_tooltip(text_value: str, w: int, h: int, mode, preserve_size: bool = Fa
     ui.show_tooltip(text_value, w, h, mode, _ui_settings(), preserve_size=preserve_size)
 
 
-def show_streaming_tooltip(chunks, w: int, h: int):
-    return ui.show_streaming_tooltip(chunks, w, h, _ui_settings())
+def show_streaming_tooltip(chunks, w: int, h: int, cancel: CancelHandle | None = None):
+    return ui.show_streaming_tooltip(chunks, w, h, _ui_settings(), cancel=cancel)
 
 
 def show_startup_hint() -> None:
@@ -321,48 +398,66 @@ def show_startup_hint() -> None:
 
 
 def main() -> None:
+    run = _begin_run()
+    set_context(f"#{run.token}")
     info("翻译热键触发")
     api.clear_error()
     set_hint_message(HINT_BUSY)
 
-    selected = get_selected_text()
-    if selected == "":
-        warn("未获取到选中文本，翻译取消")
-        # 没选到文本也是错误态，同样保持一段时间，而不是一闪而过
-        set_hint_message(HINT_NO_SELECTION, hold_ms=HINT_ERROR_DURATION, reset_to=HINT_WAITING)
-        return
+    try:
+        selected = get_selected_text()
+        if not _is_current(run):
+            info("已被新一轮取代，丢弃")
+            return
+        if selected == "":
+            warn("未获取到选中文本，翻译取消")
+            # 没选到文本也是错误态，同样保持一段时间，而不是一闪而过
+            set_hint_message(HINT_NO_SELECTION, hold_ms=HINT_ERROR_DURATION, reset_to=HINT_WAITING)
+            return
 
-    info(f"选中文本：{shorten(selected)}")
-    timer = Timer()
-    if STREAM:
-        # 流式：内容边到边显示；返回 None 表示用户中途关掉了弹窗
-        translation = show_streaming_tooltip(
-            translate_stream(selected), RESULT_MAX_WIDTH, RESULT_MAX_HEIGHT
-        )
-        if translation is None:
-            info("翻译已取消")
+        info(f"选中文本：{shorten(selected)}")
+        timer = Timer()
+        if STREAM:
+            # 流式：内容边到边显示；返回 None 表示用户关窗或被新热键取代
+            translation = show_streaming_tooltip(
+                translate_stream(selected, cancel=run.cancel),
+                RESULT_MAX_WIDTH,
+                RESULT_MAX_HEIGHT,
+                cancel=run.cancel,
+            )
+            if not _is_current(run):
+                info("已被新一轮取代，丢弃结果")
+                return
+            if translation is None:
+                info("翻译已中断")
+                _show_interrupt_hint()
+                return
+            # 只要接收过程出错，即使已经收到部分内容也按失败处理，不把半截译文当结果
+            if translation == "" or api.last_error() is not None:
+                warn("翻译失败")
+                show_tooltip(HINT_FAILURE, 15, 1, "timed", preserve_size=True)
+                _show_error_hint()
+                return
+            report(timer, last_usage())
             set_hint_message(HINT_WAITING)
             return
-        # 只要接收过程出错，即使已经收到部分内容也按失败处理，不把半截译文当结果
-        if translation == "" or api.last_error() is not None:
+
+        translation = translate_with_llm(selected, cancel=run.cancel)
+        if not _is_current(run):
+            info(f"#{run.token} 已被新一轮取代，丢弃结果")
+            return
+        if translation == "":
             warn("翻译失败")
             show_tooltip(HINT_FAILURE, 15, 1, "timed", preserve_size=True)
             _show_error_hint()
             return
         report(timer, last_usage())
+        show_tooltip(translation, RESULT_MAX_WIDTH, RESULT_MAX_HEIGHT, "persistent")
+        info("结果已显示")
         set_hint_message(HINT_WAITING)
-        return
-
-    translation = translate_with_llm(selected)
-    if translation == "":
-        warn("翻译失败")
-        show_tooltip(HINT_FAILURE, 15, 1, "timed", preserve_size=True)
-        _show_error_hint()
-        return
-    report(timer, last_usage())
-    show_tooltip(translation, RESULT_MAX_WIDTH, RESULT_MAX_HEIGHT, "persistent")
-    info("结果已显示")
-    set_hint_message(HINT_WAITING)
+    finally:
+        set_context(None)
+        _end_run(run)
 
 
 if __name__ == "__main__":

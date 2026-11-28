@@ -5,6 +5,7 @@ from __future__ import annotations
 import queue
 import sys
 import threading
+import time
 from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass
 from typing import Literal
@@ -19,6 +20,8 @@ from api import record_error, record_error_message
 from logger import error, info, warn
 
 STREAM_POLL_MS = 50
+# 弹窗刚出现的一小段时间忽略外部点击，避免选中文本后的松手/误触立刻把它关掉
+CLOSE_CLICK_GRACE_S = 0.25
 
 
 # ---------------------------------------------------------------------------
@@ -297,6 +300,7 @@ HINT_WAITING_TEXT = "等待快捷键..."
 HINT_BUSY_TEXT = "翻译中..."
 HINT_NO_SELECTION_TEXT = "未获取到文本"
 HINT_FAILURE_TEXT = "翻译失败"
+HINT_INTERRUPTED_TEXT = "翻译已中断"
 HINT_EXIT_TEXT = "正在退出..."
 
 # 定时复位用的代次与 after 句柄：只有最后一次状态更新有权复位
@@ -385,6 +389,22 @@ def set_hint_message(msg: str, hold_ms: int = 0, reset_to: str | None = None) ->
     run_in_tk(apply)
 
 
+def is_point_in_hint(x: int, y: int) -> bool:
+    """屏幕坐标是否落在右上角状态栏内；点它不算「点击译文窗外部」"""
+    root = _HINT_ROOT
+    if root is None:
+        return False
+    try:
+        if not root.winfo_exists():
+            return False
+        return (
+            root.winfo_rootx() <= x <= root.winfo_rootx() + root.winfo_width()
+            and root.winfo_rooty() <= y <= root.winfo_rooty() + root.winfo_height()
+        )
+    except (AttributeError, tkinter.TclError):
+        return False
+
+
 def create_tooltip_window(
     x: int, y: int, w: int, h: int, settings: UiSettings, tk=tkinter, master=None
 ) -> tuple:
@@ -450,6 +470,7 @@ def attach_close_handlers(
     销毁窗口前必须先调用清理函数
     """
     holder = {"listener": None, "timer": None}
+    opened_at = time.monotonic()
 
     def stop_listener():
         listener = holder["listener"]
@@ -465,10 +486,14 @@ def attach_close_handlers(
         """
         if not pressed:
             return
+        if time.monotonic() - opened_at < CLOSE_CLICK_GRACE_S:
+            return
 
         def check_and_close():
             try:
                 if not root.winfo_exists():
+                    return
+                if is_point_in_hint(x, y):
                     return
                 x1 = root.winfo_rootx()
                 y1 = root.winfo_rooty()
@@ -808,16 +833,21 @@ def show_tooltip(
 
 
 def show_streaming_tooltip(
-    chunks: Iterator[str], w: int, h: int, settings: UiSettings
+    chunks: Iterator[str],
+    w: int,
+    h: int,
+    settings: UiSettings,
+    cancel=None,
 ) -> str | None:
     """
     边接收边刷新弹窗，返回最终文本
 
-    用户在中途关闭弹窗时停止接收并返回 None
+    用户在中途关闭弹窗、或新一轮热键取消本轮时，停止接收并返回 None
 
     - 弹窗先于首个分块创建，用户立刻有反馈
     - 高度随内容增长，到 h 行封顶后靠内部滚动
     - 全程 persistent 语义：点击外部或按 Esc 关闭，并中断请求
+    - cancel 由调用方提供：取消时关闭 HTTP 响应，不必等下一个分块
     """
     global _TOOLTIP_ROOT, _TOOLTIP_TEXT, _TOOLTIP_CLEANUP
 
@@ -828,10 +858,19 @@ def show_streaming_tooltip(
     # 传输失败后冻结窗口内容：迟到的分块不得覆盖「翻译失败」
     failed = threading.Event()
 
+    def is_cancelled() -> bool:
+        return cancelled.is_set() or (cancel is not None and cancel.cancelled)
+
+    def request_cancel() -> None:
+        """关窗或被取代时都要停：关掉响应让阻塞中的读立刻返回"""
+        cancelled.set()
+        if cancel is not None:
+            cancel.cancel()
+
     def safe_destroy(_event=None):
         """关闭弹窗，并通知接收循环停下来"""
         global _TOOLTIP_ROOT, _TOOLTIP_TEXT, _TOOLTIP_CLEANUP
-        cancelled.set()
+        request_cancel()
         cleanup, _TOOLTIP_CLEANUP = _TOOLTIP_CLEANUP, None
         if cleanup:
             cleanup()
@@ -917,20 +956,22 @@ def show_streaming_tooltip(
     try:
         info("开始流式接收译文")
         for chunk in chunks:
-            if cancelled.is_set():
+            if is_cancelled():
                 break
             parts.append(chunk)
             updates.put("".join(parts))
     except Exception as e:
         failure = e
-        # 先冻结窗口，再让等待窗口就绪的线程去弹错误提示
-        failed.set()
-        record_error(e, "流式接收失败")
+        if not is_cancelled():
+            # 取消连接本身可能抛异常，那不是翻译失败，不能污染错误快照
+            # 先冻结窗口，再让等待窗口就绪的线程去弹错误提示
+            failed.set()
+            record_error(e, "流式接收失败")
     finally:
         finished.set()
 
-    if cancelled.is_set():
-        warn("翻译已中断（用户关闭弹窗）")
+    if is_cancelled():
+        warn("翻译已中断")
         return None
 
     result_text = normalize_result("".join(parts))

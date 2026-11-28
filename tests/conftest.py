@@ -105,10 +105,11 @@ def missing():
 
 @pytest.fixture
 def reset_mods(app):
-    """用例前后重置修饰键状态，避免用例之间相互污染"""
-    app._pressed_mods = set()
+    """用例前后重置热键状态，避免用例之间相互污染"""
+    empty = (set(), {}, 0.0)
+    app._pressed_mods, app._pressed_trigger_keys, app._last_trigger_time = empty
     yield
-    app._pressed_mods = set()
+    app._pressed_mods, app._pressed_trigger_keys, app._last_trigger_time = empty
 
 
 @pytest.fixture

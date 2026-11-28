@@ -45,7 +45,7 @@ def test_empty_selection_shows_hint(app, ui, monkeypatch):
 def test_successful_translation_shows_persistent_tooltip(app, ui, monkeypatch):
     """翻译成功时弹出可交互的结果窗口"""
     monkeypatch.setattr(app, "get_selected_text", lambda: "hello")
-    monkeypatch.setattr(app, "translate_with_llm", lambda _text: "你好")
+    monkeypatch.setattr(app, "translate_with_llm", lambda _text, **_kwargs: "你好")
 
     app.main()
 
@@ -58,7 +58,7 @@ def test_successful_translation_shows_persistent_tooltip(app, ui, monkeypatch):
 def test_failed_translation_shows_timed_tooltip(app, ui, monkeypatch):
     """翻译失败时弹出自动关闭的错误提示"""
     monkeypatch.setattr(app, "get_selected_text", lambda: "hello")
-    monkeypatch.setattr(app, "translate_with_llm", lambda _text: "")
+    monkeypatch.setattr(app, "translate_with_llm", lambda _text, **_kwargs: "")
 
     app.main()
 
@@ -72,7 +72,7 @@ def test_selected_text_is_passed_to_translator(app, ui, monkeypatch):
     """清洗后的选中文本应原样传给翻译"""
     seen = []
     monkeypatch.setattr(app, "get_selected_text", lambda: "hello world")
-    monkeypatch.setattr(app, "translate_with_llm", lambda text: seen.append(text) or "你好")
+    monkeypatch.setattr(app, "translate_with_llm", lambda text, **_kwargs: seen.append(text) or "你好")
 
     app.main()
 
@@ -82,7 +82,7 @@ def test_selected_text_is_passed_to_translator(app, ui, monkeypatch):
 def test_hint_resets_after_each_run(app, ui, monkeypatch):
     """每轮结束后提示框回到「等待快捷键...」"""
     monkeypatch.setattr(app, "get_selected_text", lambda: "hello")
-    monkeypatch.setattr(app, "translate_with_llm", lambda _text: "你好")
+    monkeypatch.setattr(app, "translate_with_llm", lambda _text, **_kwargs: "你好")
 
     app.main()
     app.main()
@@ -105,7 +105,7 @@ def test_tooltip_size_follows_config(make_app, build_config, monkeypatch):
     app = make_app(build_config(tooltip_result_max_width=50, tooltip_result_max_height=12))
     tooltips = []
     monkeypatch.setattr(app, "get_selected_text", lambda: "hello")
-    monkeypatch.setattr(app, "translate_with_llm", lambda _text: "你好")
+    monkeypatch.setattr(app, "translate_with_llm", lambda _text, **_kwargs: "你好")
     monkeypatch.setattr(app, "set_hint_message", lambda _msg, **_kwargs: None)
     monkeypatch.setattr(app, "print", lambda *_args, **_kwargs: None, raising=False)
     monkeypatch.setattr(
@@ -138,13 +138,13 @@ def test_stream_enabled_uses_streaming_display(streaming, make_app, build_config
     app = streaming(make_app, build_config)
     calls = []
     monkeypatch.setattr(
-        app, "translate_with_llm", lambda _text: pytest.fail("不应调用一次性翻译")
+        app, "translate_with_llm", lambda _text, **_kwargs: pytest.fail("不应调用一次性翻译")
     )
-    monkeypatch.setattr(app, "translate_stream", lambda _text: iter(["你", "好"]))
+    monkeypatch.setattr(app, "translate_stream", lambda _text, **_kwargs: iter(["你", "好"]))
     monkeypatch.setattr(
         app,
         "show_streaming_tooltip",
-        lambda chunks, w, h: calls.append((list(chunks), w, h)) or "你好",
+        lambda chunks, w, h, **_kwargs: calls.append((list(chunks), w, h)) or "你好",
     )
 
     app.main()
@@ -158,9 +158,9 @@ def test_stream_size_follows_config(streaming, make_app, build_config, monkeypat
         make_app, build_config, tooltip_result_max_width=50, tooltip_result_max_height=12
     )
     sizes = []
-    monkeypatch.setattr(app, "translate_stream", lambda _text: iter(()))
+    monkeypatch.setattr(app, "translate_stream", lambda _text, **_kwargs: iter(()))
     monkeypatch.setattr(
-        app, "show_streaming_tooltip", lambda _chunks, w, h: sizes.append((w, h)) or "你好"
+        app, "show_streaming_tooltip", lambda _chunks, w, h, **_kwargs: sizes.append((w, h)) or "你好"
     )
 
     app.main()
@@ -172,8 +172,8 @@ def test_stream_error_shows_timed_tooltip(streaming, make_app, build_config, mon
     """一块都没收到时弹出自动关闭的错误提示"""
     app = streaming(make_app, build_config)
     tooltips = []
-    monkeypatch.setattr(app, "translate_stream", lambda _text: iter(()))
-    monkeypatch.setattr(app, "show_streaming_tooltip", lambda *_args: "")
+    monkeypatch.setattr(app, "translate_stream", lambda _text, **_kwargs: iter(()))
+    monkeypatch.setattr(app, "show_streaming_tooltip", lambda *_args, **_kwargs: "")
     monkeypatch.setattr(
         app, "show_tooltip", lambda text, w, h, mode, **_kwargs: tooltips.append((text, w, h, mode))
     )
@@ -187,8 +187,8 @@ def test_stream_success_shows_no_extra_tooltip(streaming, make_app, build_config
     """流式成功时结果已由增量弹窗展示，不再补一个窗口"""
     app = streaming(make_app, build_config)
     tooltips = []
-    monkeypatch.setattr(app, "translate_stream", lambda _text: iter(["你好"]))
-    monkeypatch.setattr(app, "show_streaming_tooltip", lambda *_args: "你好")
+    monkeypatch.setattr(app, "translate_stream", lambda _text, **_kwargs: iter(["你好"]))
+    monkeypatch.setattr(app, "show_streaming_tooltip", lambda *_args, **_kwargs: "你好")
     monkeypatch.setattr(
         app, "show_tooltip", lambda text, w, h, mode, **_kwargs: tooltips.append((text, w, h, mode))
     )
@@ -202,8 +202,8 @@ def test_stream_cancelled_shows_nothing(streaming, make_app, build_config, monke
     """用户中途关掉弹窗时不再弹错误提示"""
     app = streaming(make_app, build_config)
     tooltips = []
-    monkeypatch.setattr(app, "translate_stream", lambda _text: iter(["你"]))
-    monkeypatch.setattr(app, "show_streaming_tooltip", lambda *_args: None)
+    monkeypatch.setattr(app, "translate_stream", lambda _text, **_kwargs: iter(["你"]))
+    monkeypatch.setattr(app, "show_streaming_tooltip", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(
         app, "show_tooltip", lambda text, w, h, mode, **_kwargs: tooltips.append((text, w, h, mode))
     )
@@ -216,9 +216,9 @@ def test_stream_cancelled_shows_nothing(streaming, make_app, build_config, monke
 def test_stream_disabled_uses_oneshot_display(app, ui, monkeypatch):
     """关闭流式时仍走一次性翻译，不触碰流式路径"""
     monkeypatch.setattr(app, "get_selected_text", lambda: "hello")
-    monkeypatch.setattr(app, "translate_with_llm", lambda _text: "你好")
-    monkeypatch.setattr(app, "translate_stream", lambda _text: pytest.fail("不应走流式"))
-    monkeypatch.setattr(app, "show_streaming_tooltip", lambda *_args: pytest.fail("不应走流式"))
+    monkeypatch.setattr(app, "translate_with_llm", lambda _text, **_kwargs: "你好")
+    monkeypatch.setattr(app, "translate_stream", lambda _text, **_kwargs: pytest.fail("不应走流式"))
+    monkeypatch.setattr(app, "show_streaming_tooltip", lambda *_args, **_kwargs: pytest.fail("不应走流式"))
 
     app.main()
 
@@ -232,8 +232,8 @@ def test_stream_hint_resets_after_run(streaming, make_app, build_config, monkeyp
     app = streaming(make_app, build_config)
     hints = []
     monkeypatch.setattr(app, "set_hint_message", lambda msg, **_kwargs: hints.append(msg))
-    monkeypatch.setattr(app, "translate_stream", lambda _text: iter(("你好",)))
-    monkeypatch.setattr(app, "show_streaming_tooltip", lambda *_args: "你好")
+    monkeypatch.setattr(app, "translate_stream", lambda _text, **_kwargs: iter(("你好",)))
+    monkeypatch.setattr(app, "show_streaming_tooltip", lambda *_args, **_kwargs: "你好")
 
     app.main()
 
@@ -245,11 +245,11 @@ def test_stream_partial_failure_still_shows_error(streaming, make_app, build_con
     app = streaming(make_app, build_config)
     tooltips, hints = [], []
 
-    def fake_stream(*_args):
+    def fake_stream(*_args, **_kwargs):
         app.api.record_error_message("连接失败", "连接中断")
         return "你"
 
-    monkeypatch.setattr(app, "translate_stream", lambda _text: iter(["你"]))
+    monkeypatch.setattr(app, "translate_stream", lambda _text, **_kwargs: iter(["你"]))
     monkeypatch.setattr(app, "show_streaming_tooltip", fake_stream)
     monkeypatch.setattr(
         app, "show_tooltip", lambda text, w, h, mode, **_kwargs: tooltips.append((text, w, h, mode))
@@ -260,3 +260,86 @@ def test_stream_partial_failure_still_shows_error(streaming, make_app, build_con
 
     assert tooltips == [("翻译失败", 15, 1, "timed")]
     assert hints == ["翻译中...", "翻译失败：连接失败"]
+
+
+# ===== 热键重入：后来者覆盖 =====
+
+
+def test_begin_run_cancels_previous(app):
+    """新一轮登记时取消上一轮；旧轮结束时不能把新轮注销掉"""
+    first = app._begin_run()
+    second = app._begin_run()
+
+    assert first.cancel.cancelled
+    assert not second.cancel.cancelled
+    assert not app._is_current(first)
+    assert app._is_current(second)
+
+    app._end_run(first)
+    assert app._is_current(second)
+    app._end_run(second)
+
+
+def test_superseded_stream_result_is_discarded(streaming, make_app, build_config, monkeypatch):
+    """接收期间来了新热键：旧轮的迟到结果不弹窗、也不写状态栏"""
+    app = streaming(make_app, build_config)
+    hints, tooltips = [], []
+
+    def superseded(*_args, **_kwargs):
+        # 模拟新热键在接收期间到来并迅速结束，使当前轮次失效
+        other = app._begin_run()
+        app._end_run(other)
+        return "旧译文"
+
+    monkeypatch.setattr(app, "translate_stream", lambda _text, **_kwargs: iter(["旧"]))
+    monkeypatch.setattr(app, "show_streaming_tooltip", superseded)
+    monkeypatch.setattr(app, "set_hint_message", lambda msg, **_kwargs: hints.append(msg))
+    monkeypatch.setattr(app, "show_tooltip", lambda *_args, **_kwargs: tooltips.append(_args))
+
+    app.main()
+
+    assert hints == ["翻译中..."]
+    assert tooltips == []
+
+
+def test_stream_interrupt_shows_interrupted_hint(streaming, make_app, build_config, monkeypatch):
+    """用户关窗：状态栏短暂显示「翻译已中断」，不静默回等待、也不当失败"""
+    app = streaming(make_app, build_config)
+    hints, calls = [], []
+
+    def record(msg, **kwargs):
+        hints.append(msg)
+        calls.append((msg, kwargs))
+
+    monkeypatch.setattr(app, "translate_stream", lambda _text, **_kwargs: iter(["你"]))
+    monkeypatch.setattr(app, "show_streaming_tooltip", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(app, "show_tooltip", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(app, "set_hint_message", record)
+
+    app.main()
+
+    assert hints == ["翻译中...", "翻译已中断"]
+    assert calls[-1][1]["reset_to"] == "等待快捷键..."
+    assert calls[-1][1]["hold_ms"] == app.HINT_ERROR_DURATION
+
+
+def test_main_logs_carry_run_number(app, monkeypatch):
+    """一轮翻译的终端日志带轮次，且结束后清掉上下文"""
+    import io
+
+    import logger
+
+    stream = io.StringIO()
+    logger.configure("INFO", stream)
+    try:
+        monkeypatch.setattr(app, "get_selected_text", lambda: "hello")
+        monkeypatch.setattr(app, "translate_with_llm", lambda *_a, **_k: "你好")
+        monkeypatch.setattr(app, "set_hint_message", lambda *_a, **_k: None)
+        monkeypatch.setattr(app, "show_tooltip", lambda *_a, **_k: None)
+        app.main()
+    finally:
+        logger.configure("INFO", None)
+
+    lines = stream.getvalue().splitlines()
+    assert any("[INFO ] [#" in line for line in lines)
+    assert logger._log_context.tag is None

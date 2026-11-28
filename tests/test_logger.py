@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import io
 import re
+import threading
 import time
 
 import pytest
@@ -24,6 +25,38 @@ def test_message_uses_unified_format(output):
     logger.info("你好")
 
     assert re.fullmatch(r"\[\d{2}:\d{2}:\d{2}\] \[INFO \] 你好", output.getvalue().strip())
+
+
+def test_context_tag_is_prepended(output):
+    """设置轮次后，该线程的所有日志都带上前缀"""
+    logger.set_context("#3")
+    try:
+        logger.info("翻译热键触发")
+    finally:
+        logger.set_context(None)
+
+    assert re.fullmatch(
+        r"\[\d{2}:\d{2}:\d{2}\] \[INFO \] \[#3\] 翻译热键触发",
+        output.getvalue().strip(),
+    )
+
+
+def test_context_is_thread_local(output):
+    """轮次只作用于当前线程；没有上下文的线程仍输出原格式"""
+    logger.set_context("#1")
+    logger.info("主线程日志")
+
+    def worker():
+        logger.info("子线程日志")
+
+    thread = threading.Thread(target=worker)
+    thread.start()
+    thread.join()
+    logger.set_context(None)
+
+    first, second = output.getvalue().strip().splitlines()
+    assert "[#1]" in first
+    assert "[#1]" not in second
 
 
 def test_all_levels_are_padded_consistently(output):
