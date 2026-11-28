@@ -13,10 +13,15 @@ def ui(app, monkeypatch):
     - hints: 右上角提示框文本的变化序列
     - tooltips: 弹窗调用参数 (text, w, h, mode)
     """
-    state = {"hints": [], "tooltips": []}
-    monkeypatch.setattr(app, "set_hint_message", state["hints"].append)
+    state = {"hints": [], "hint_calls": [], "tooltips": []}
+
+    def record_hint(msg, **kwargs):
+        state["hints"].append(msg)
+        state["hint_calls"].append((msg, kwargs))
+
+    monkeypatch.setattr(app, "set_hint_message", record_hint)
     monkeypatch.setattr(
-        app, "show_tooltip", lambda text, w, h, mode: state["tooltips"].append((text, w, h, mode))
+        app, "show_tooltip", lambda text, w, h, mode, **_kwargs: state["tooltips"].append((text, w, h, mode))
     )
     # main 模块没有 print 这个属性，需要 raising=False 才允许挂一个上去
     monkeypatch.setattr(app, "print", lambda *_args, **_kwargs: None, raising=False)
@@ -29,7 +34,11 @@ def test_empty_selection_shows_hint(app, ui, monkeypatch):
 
     app.main()
 
-    assert ui["hints"] == ["翻译中...", "未获取到文本", "等待快捷键..."]
+    assert ui["hints"] == ["翻译中...", "未获取到文本"]
+    assert ui["hint_calls"][-1][1] == {
+        "hold_ms": app.HINT_ERROR_DURATION,
+        "reset_to": "等待快捷键...",
+    }
     assert ui["tooltips"] == []
 
 
@@ -54,7 +63,9 @@ def test_failed_translation_shows_timed_tooltip(app, ui, monkeypatch):
     app.main()
 
     assert ui["tooltips"] == [("翻译失败", 15, 1, "timed")]
-    assert ui["hints"][-1] == "等待快捷键..."
+    assert ui["hints"][-1] == "翻译失败"
+    assert ui["hint_calls"][-1][1]["reset_to"] == "等待快捷键..."
+    assert ui["hint_calls"][-1][1]["hold_ms"] == app.HINT_ERROR_DURATION
 
 
 def test_selected_text_is_passed_to_translator(app, ui, monkeypatch):
@@ -95,10 +106,10 @@ def test_tooltip_size_follows_config(make_app, build_config, monkeypatch):
     tooltips = []
     monkeypatch.setattr(app, "get_selected_text", lambda: "hello")
     monkeypatch.setattr(app, "translate_with_llm", lambda _text: "你好")
-    monkeypatch.setattr(app, "set_hint_message", lambda _msg: None)
+    monkeypatch.setattr(app, "set_hint_message", lambda _msg, **_kwargs: None)
     monkeypatch.setattr(app, "print", lambda *_args, **_kwargs: None, raising=False)
     monkeypatch.setattr(
-        app, "show_tooltip", lambda text, w, h, mode: tooltips.append((text, w, h, mode))
+        app, "show_tooltip", lambda text, w, h, mode, **_kwargs: tooltips.append((text, w, h, mode))
     )
 
     app.main()
@@ -115,7 +126,7 @@ def streaming(monkeypatch):
     def _build(make_app, build_config, **config):
         app = make_app(build_config(stream=True, **config))
         monkeypatch.setattr(app, "get_selected_text", lambda: "hello")
-        monkeypatch.setattr(app, "set_hint_message", lambda _msg: None)
+        monkeypatch.setattr(app, "set_hint_message", lambda _msg, **_kwargs: None)
         monkeypatch.setattr(app, "print", lambda *_args, **_kwargs: None, raising=False)
         return app
 
@@ -164,7 +175,7 @@ def test_stream_error_shows_timed_tooltip(streaming, make_app, build_config, mon
     monkeypatch.setattr(app, "translate_stream", lambda _text: iter(()))
     monkeypatch.setattr(app, "show_streaming_tooltip", lambda *_args: "")
     monkeypatch.setattr(
-        app, "show_tooltip", lambda text, w, h, mode: tooltips.append((text, w, h, mode))
+        app, "show_tooltip", lambda text, w, h, mode, **_kwargs: tooltips.append((text, w, h, mode))
     )
 
     app.main()
@@ -179,7 +190,7 @@ def test_stream_success_shows_no_extra_tooltip(streaming, make_app, build_config
     monkeypatch.setattr(app, "translate_stream", lambda _text: iter(["你好"]))
     monkeypatch.setattr(app, "show_streaming_tooltip", lambda *_args: "你好")
     monkeypatch.setattr(
-        app, "show_tooltip", lambda text, w, h, mode: tooltips.append((text, w, h, mode))
+        app, "show_tooltip", lambda text, w, h, mode, **_kwargs: tooltips.append((text, w, h, mode))
     )
 
     app.main()
@@ -194,7 +205,7 @@ def test_stream_cancelled_shows_nothing(streaming, make_app, build_config, monke
     monkeypatch.setattr(app, "translate_stream", lambda _text: iter(["你"]))
     monkeypatch.setattr(app, "show_streaming_tooltip", lambda *_args: None)
     monkeypatch.setattr(
-        app, "show_tooltip", lambda text, w, h, mode: tooltips.append((text, w, h, mode))
+        app, "show_tooltip", lambda text, w, h, mode, **_kwargs: tooltips.append((text, w, h, mode))
     )
 
     app.main()
@@ -220,10 +231,32 @@ def test_stream_hint_resets_after_run(streaming, make_app, build_config, monkeyp
     """流式跑完后右上角提示同样复位"""
     app = streaming(make_app, build_config)
     hints = []
-    monkeypatch.setattr(app, "set_hint_message", hints.append)
+    monkeypatch.setattr(app, "set_hint_message", lambda msg, **_kwargs: hints.append(msg))
     monkeypatch.setattr(app, "translate_stream", lambda _text: iter(("你好",)))
     monkeypatch.setattr(app, "show_streaming_tooltip", lambda *_args: "你好")
 
     app.main()
 
     assert hints == ["翻译中...", "等待快捷键..."]
+
+
+def test_stream_partial_failure_still_shows_error(streaming, make_app, build_config, monkeypatch):
+    """流式收到半截后失败：不能把残文当成功，状态栏给出带原因的简略报错"""
+    app = streaming(make_app, build_config)
+    tooltips, hints = [], []
+
+    def fake_stream(*_args):
+        app.api.record_error_message("连接失败", "连接中断")
+        return "你"
+
+    monkeypatch.setattr(app, "translate_stream", lambda _text: iter(["你"]))
+    monkeypatch.setattr(app, "show_streaming_tooltip", fake_stream)
+    monkeypatch.setattr(
+        app, "show_tooltip", lambda text, w, h, mode, **_kwargs: tooltips.append((text, w, h, mode))
+    )
+    monkeypatch.setattr(app, "set_hint_message", lambda msg, **_kwargs: hints.append(msg))
+
+    app.main()
+
+    assert tooltips == [("翻译失败", 15, 1, "timed")]
+    assert hints == ["翻译中...", "翻译失败：连接失败"]

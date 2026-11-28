@@ -155,6 +155,66 @@ def test_set_hint_message_updates_in_tk_thread(tk_runtime, monkeypatch):
     assert seen == [("翻译中...", tk_runtime.root.creator)]
 
 
+def test_hint_message_holds_then_resets(tk_runtime, monkeypatch):
+    """带 hold_ms 的状态更新到点后复位到指定文案"""
+    seen = []
+    monkeypatch.setattr(ui, "_HINT_ROOT", FakeRoot())
+    monkeypatch.setattr(ui, "_apply_hint_message", lambda msg: seen.append(msg))
+    monkeypatch.setattr(ui, "_HINT_TOKEN", 0)
+    monkeypatch.setattr(ui, "_HINT_RESET_AFTER", None)
+    ui.run_in_tk(lambda: None, wait=True)
+
+    # 只截获定时复位回调，Tk 事件循环自己的 after 仍走原实现
+    root = ui._tk_root
+    original_after = root.after
+    captured = []
+
+    def record_after(ms, fn):
+        if ms == 3000:
+            captured.append(fn)
+            return len(captured)
+        return original_after(ms, fn)
+
+    monkeypatch.setattr(root, "after", record_after)
+
+    ui.set_hint_message("翻译失败：连接失败", hold_ms=3000, reset_to="等待快捷键...")
+    ui.run_in_tk(lambda: None, wait=True)
+    assert seen == ["翻译失败：连接失败"]
+
+    captured[0]()
+    assert seen == ["翻译失败：连接失败", "等待快捷键..."]
+
+
+def test_new_hint_interrupts_pending_reset(tk_runtime, monkeypatch):
+    """下一次热键立刻打断错误保持，过期的定时器不能再把状态改回等待"""
+    seen = []
+    monkeypatch.setattr(ui, "_HINT_ROOT", FakeRoot())
+    monkeypatch.setattr(ui, "_apply_hint_message", lambda msg: seen.append(msg))
+    monkeypatch.setattr(ui, "_HINT_TOKEN", 0)
+    monkeypatch.setattr(ui, "_HINT_RESET_AFTER", None)
+    ui.run_in_tk(lambda: None, wait=True)
+
+    root = ui._tk_root
+    original_after = root.after
+    captured = []
+
+    def record_after(ms, fn):
+        if ms == 3000:
+            captured.append(fn)
+            return len(captured)
+        return original_after(ms, fn)
+
+    monkeypatch.setattr(root, "after", record_after)
+
+    ui.set_hint_message("翻译失败：连接失败", hold_ms=3000, reset_to="等待快捷键...")
+    ui.set_hint_message("翻译中...")
+    ui.run_in_tk(lambda: None, wait=True)
+
+    # 旧定时器即便被执行，代次也已过期
+    captured[0]()
+    assert seen == ["翻译失败：连接失败", "翻译中..."]
+
+
 def test_create_tooltip_window_uses_toplevel_when_master_given():
     """真实运行时弹窗挂在共享根窗口下，而不是各建一个 Tk 解释器"""
     fake = FakeTkinter()

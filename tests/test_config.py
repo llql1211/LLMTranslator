@@ -149,6 +149,24 @@ def test_font_settings_are_optional(make_app, build_config, missing):
     assert app.TOOLTIP_FONT_SIZE == 11
 
 
+def test_hint_error_duration_is_optional(make_app, build_config, missing):
+    """旧配置没写状态栏保持时长时用内置默认值 3 秒"""
+    app = make_app(build_config(hint_error_duration_ms=missing))
+
+    assert app.HINT_ERROR_DURATION == 3000
+
+
+@pytest.mark.parametrize("value", ["3s", -1, 1.5, True])
+def test_invalid_hint_error_duration_is_rejected(tmp_path, build_config, value):
+    """状态栏保持时长必须是非负整数"""
+    path = write(tmp_path / "config.toml", build_config(hint_error_duration_ms=value))
+
+    with pytest.raises(main.ConfigError) as exc:
+        main.load_config(path)
+
+    assert "hint_error_duration_ms" in str(exc.value)
+
+
 def test_syntax_error_raises(tmp_path):
     """TOML 语法错误应有明确提示，而不是抛裸的 TOMLDecodeError"""
     path = write(tmp_path / "config.toml", 'base_url = "unterminated\n')

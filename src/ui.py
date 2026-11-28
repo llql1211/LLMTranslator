@@ -15,6 +15,7 @@ import tkinter.font
 import pyautogui
 from pynput import mouse
 
+from api import record_error, record_error_message
 from logger import error, info, warn
 
 STREAM_POLL_MS = 50
@@ -282,11 +283,25 @@ _TOOLTIP_TEXT = None
 # 当前弹窗关闭方式的清理函数（停鼠标监听、取消定时器）
 _TOOLTIP_CLEANUP: Callable[[], None] | None = None
 
+# 译文窗是单例：每一次显示都会递增代次，延迟写入据此丢弃上一轮的残留回调
+_TOOLTIP_GEN = 0
+
 # 右上角常驻提示框
 _HINT_ROOT = None
 _HINT_LABEL = None
 _HINT_ACCENT = None
 _HINT_THEME = "light"
+
+# 状态栏文案集中在这里，主流程与建窗时共用，避免各处写死字符串
+HINT_WAITING_TEXT = "等待快捷键..."
+HINT_BUSY_TEXT = "翻译中..."
+HINT_NO_SELECTION_TEXT = "未获取到文本"
+HINT_FAILURE_TEXT = "翻译失败"
+HINT_EXIT_TEXT = "正在退出..."
+
+# 定时复位用的代次与 after 句柄：只有最后一次状态更新有权复位
+_HINT_TOKEN = 0
+_HINT_RESET_AFTER = None
 
 # 主题 → 状态 → (底色, 文字色, 左侧强调条颜色)
 # 浅色模式统一白底，靠文字色与左侧强调条区分状态；深色模式沿用原有的深色配色
@@ -333,11 +348,39 @@ def _apply_hint_message(msg: str) -> None:
         pass
 
 
-def set_hint_message(msg: str) -> None:
-    """线程安全地更新右上角常驻提示框的文本与状态配色"""
+def set_hint_message(msg: str, hold_ms: int = 0, reset_to: str | None = None) -> None:
+    """
+    线程安全地更新右上角常驻提示框的文本与状态配色
+
+    - hold_ms > 0 且给了 reset_to 时，到点自动复位到 reset_to
+    - 任何新的状态更新都会递增代次并取消待执行的复位：下一次热键（「翻译中...」）
+      会立刻打断「翻译失败」的保持，过期定时器不会把新状态改回「等待」
+    """
     def apply() -> None:
+        global _HINT_TOKEN, _HINT_RESET_AFTER
+        if _HINT_RESET_AFTER is not None:
+            try:
+                if _tk_root is not None:
+                    _tk_root.after_cancel(_HINT_RESET_AFTER)
+            except Exception:
+                # 根窗口可能已销毁，或测试替身没有 after_cancel；复位失败不影响新文案
+                pass
+            _HINT_RESET_AFTER = None
+        _HINT_TOKEN += 1
+        token = _HINT_TOKEN
         if _HINT_ROOT and _HINT_ROOT.winfo_exists():
             _apply_hint_message(msg)
+        if hold_ms > 0 and reset_to is not None:
+            def reset() -> None:
+                global _HINT_TOKEN, _HINT_RESET_AFTER
+                if token != _HINT_TOKEN:
+                    return
+                _HINT_RESET_AFTER = None
+                if _HINT_ROOT and _HINT_ROOT.winfo_exists():
+                    _apply_hint_message(reset_to)
+
+            if _tk_root is not None:
+                _HINT_RESET_AFTER = _tk_root.after(hold_ms, reset)
 
     run_in_tk(apply)
 
@@ -675,18 +718,37 @@ def _apply_folded_text(text_area, text: str, w: int, h: int) -> None:
     fit_tooltip_height(text_area, folded, w, h)
 
 
+def _apply_folded_text_if_current(gen: int, text_area, text: str, w: int, h: int) -> None:
+    """延迟写入前核对代次；同一窗口被下一轮翻译复用时，旧回调直接作废"""
+    if gen == _TOOLTIP_GEN:
+        _apply_folded_text(text_area, text, w, h)
+
+
+def _write_text_if_current(gen: int, text_area, text: str) -> None:
+    """只换文本不动尺寸：错误提示复用流式译文窗时保持原来的宽高与位置"""
+    if gen != _TOOLTIP_GEN:
+        return
+    try:
+        text_area.delete("1.0", tkinter.END)
+        text_area.insert(tkinter.END, text)
+    except tkinter.TclError:
+        pass
+
+
 def show_tooltip(
     text: str,
     w: int,
     h: int,
     mode: Literal["timed", "persistent"],
     settings: UiSettings,
+    preserve_size: bool = False,
 ) -> None:
     """
     在鼠标右下角显示无边框矩形文本框
 
     - w: 字符, h: 行
     - "timed" 定时关闭，"persistent" 点击外部或按 Esc 关闭
+    - preserve_size：复用已有窗口时只换文本，不改宽高和位置（错误提示用）
     - 不抢焦点，点击弹窗内部可选中文本，鼠标悬停可滚动
     """
     global _TOOLTIP_ROOT, _TOOLTIP_TEXT, _TOOLTIP_CLEANUP
@@ -707,27 +769,34 @@ def show_tooltip(
         _TOOLTIP_TEXT = None
 
     def update_or_create():
-        global _TOOLTIP_ROOT, _TOOLTIP_TEXT, _TOOLTIP_CLEANUP
+        global _TOOLTIP_ROOT, _TOOLTIP_TEXT, _TOOLTIP_CLEANUP, _TOOLTIP_GEN
 
         x, y = tooltip_position(w, h, settings)
+        _TOOLTIP_GEN += 1
+        gen = _TOOLTIP_GEN
 
         if _TOOLTIP_TEXT and _TOOLTIP_ROOT and _TOOLTIP_ROOT.winfo_exists():
-            # 复用已有窗口：移动位置、更新文本、重绑关闭方式
+            # 复用已有窗口：重绑关闭方式；错误提示保留原来的宽高与位置
             root, text_area = _TOOLTIP_ROOT, _TOOLTIP_TEXT
             if _TOOLTIP_CLEANUP:
                 _TOOLTIP_CLEANUP()
+            if preserve_size:
+                root.after(0, lambda: _write_text_if_current(gen, text_area, text))
+                _TOOLTIP_CLEANUP = attach_close_handlers(root, safe_destroy, mode, settings)
+                root.lift()
+                return
             root.geometry(f"+{x}+{y}")
             text_area.config(width=w)
             text_area.delete(1.0, tkinter.END)
             # 窗口映射后才能按当前字体宽度折行
-            root.after(0, lambda: _apply_folded_text(text_area, text, w, h))
+            root.after(0, lambda: _apply_folded_text_if_current(gen, text_area, text, w, h))
             _TOOLTIP_CLEANUP = attach_close_handlers(root, safe_destroy, mode, settings)
             root.lift()
             return
 
         # 首次创建窗口：挂在唯一的 Tk 根窗口下，不新建 Tcl 解释器
         root, text_area = create_tooltip_window(x, y, w, h, settings, master=_tk_root)
-        root.after(0, lambda: _apply_folded_text(text_area, text, w, h))
+        root.after(0, lambda: _apply_folded_text_if_current(gen, text_area, text, w, h))
 
         _TOOLTIP_ROOT = root
         _TOOLTIP_TEXT = text_area
@@ -756,6 +825,8 @@ def show_streaming_tooltip(
     window_ready = threading.Event()
     finished = threading.Event()
     cancelled = threading.Event()
+    # 传输失败后冻结窗口内容：迟到的分块不得覆盖「翻译失败」
+    failed = threading.Event()
 
     def safe_destroy(_event=None):
         """关闭弹窗，并通知接收循环停下来"""
@@ -783,14 +854,19 @@ def show_streaming_tooltip(
 
     layout: TooltipLayout | None = None
 
-    def poll():
-        """在 Tk 线程内刷新弹窗"""
+    def poll(gen: int):
+        """在 Tk 线程内刷新弹窗；窗口被新一轮复用或接收失败时立即停手"""
         nonlocal layout
+        if gen != _TOOLTIP_GEN or failed.is_set():
+            return
         root, text_area = _TOOLTIP_ROOT, _TOOLTIP_TEXT
         if not root or not text_area or not root.winfo_exists():
             return
 
         latest = drain()
+        # 失败信号可能在 drain 期间到达，写入前再核对一次
+        if failed.is_set():
+            return
         if latest is not None:
             display = normalize_result(latest)
             if layout is None:
@@ -798,12 +874,14 @@ def show_streaming_tooltip(
             refresh_stream_text(text_area, layout, display, w, h)
 
         if not finished.is_set():
-            root.after(STREAM_POLL_MS, poll)
+            root.after(STREAM_POLL_MS, lambda: poll(gen))
 
     def create_and_run():
-        global _TOOLTIP_ROOT, _TOOLTIP_TEXT, _TOOLTIP_CLEANUP
+        global _TOOLTIP_ROOT, _TOOLTIP_TEXT, _TOOLTIP_CLEANUP, _TOOLTIP_GEN
 
         x, y = tooltip_position(w, h, settings)
+        _TOOLTIP_GEN += 1
+        gen = _TOOLTIP_GEN
 
         if _TOOLTIP_ROOT and _TOOLTIP_TEXT and _TOOLTIP_ROOT.winfo_exists():
             # 复用已有窗口：清空内容、重绑关闭方式
@@ -817,7 +895,7 @@ def show_streaming_tooltip(
             _TOOLTIP_CLEANUP = attach_close_handlers(root, safe_destroy, "persistent", settings)
             root.lift()
             window_ready.set()
-            root.after(0, poll)
+            root.after(0, lambda: poll(gen))
             return
 
         root, text_area = create_tooltip_window(x, y, w, 1, settings, master=_tk_root)
@@ -827,7 +905,7 @@ def show_streaming_tooltip(
 
         window_ready.set()
         # 放到事件循环里执行，确保第一次测量时窗口已经完成布局
-        root.after(0, poll)
+        root.after(0, lambda: poll(gen))
         # 事件循环由 Tk 线程常驻运行，这里不能也不必再开 mainloop
 
     run_in_tk(create_and_run)
@@ -845,6 +923,9 @@ def show_streaming_tooltip(
             updates.put("".join(parts))
     except Exception as e:
         failure = e
+        # 先冻结窗口，再让等待窗口就绪的线程去弹错误提示
+        failed.set()
+        record_error(e, "流式接收失败")
     finally:
         finished.set()
 
@@ -853,11 +934,11 @@ def show_streaming_tooltip(
         return None
 
     result_text = normalize_result("".join(parts))
-    if failure is not None:
-        error(f"翻译中断：{failure}")
-    elif result_text == "":
+    # 传输异常的完整报错已由 record_error 输出，这里只处理没有异常的路径
+    if failure is None and result_text == "":
         warn("流式响应未返回任何内容")
-    else:
+        record_error_message("空响应", "流式响应未返回任何内容")
+    elif failure is None:
         info(f"译文接收完成，共 {len(result_text)} 字符")
 
     return result_text
@@ -874,7 +955,7 @@ def show_startup_hint(theme: str = "light") -> None:
         global _HINT_ROOT, _HINT_LABEL, _HINT_ACCENT, _HINT_THEME
 
         _HINT_THEME = theme if theme in _HINT_STYLES else "light"
-        bg, fg, accent_color = _hint_style("等待快捷键...", _HINT_THEME)
+        bg, fg, accent_color = _hint_style(HINT_WAITING_TEXT, _HINT_THEME)
 
         # 挂在唯一的 Tk 根窗口下，不在调用线程里新建 Tcl 解释器
         root = tkinter.Toplevel(_tk_root)
@@ -891,7 +972,7 @@ def show_startup_hint(theme: str = "light") -> None:
 
         label = tkinter.Label(
             root,
-            text="等待快捷键...",
+            text=HINT_WAITING_TEXT,
             font=("Microsoft YaHei", 11, "bold"),
             bg=bg,
             fg=fg,

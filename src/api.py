@@ -28,6 +28,82 @@ def last_usage() -> Usage:
 
 
 @dataclass(frozen=True)
+class TranslationError:
+    """一次失败的分类信息：kind 给状态栏看，detail 给控制台看"""
+
+    kind: str
+    detail: str
+
+
+# 最近一次翻译的错误信息。请求层与流式接收层写入，主流程读取后决定提示文案。
+_last_error: TranslationError | None = None
+
+
+def last_error() -> TranslationError | None:
+    """返回最近一次翻译的错误快照；没有错误时为 None"""
+    return _last_error
+
+
+def clear_error() -> None:
+    """每轮翻译开始时清空上一轮的错误，避免旧错误被带到新提示里"""
+    global _last_error
+    _last_error = None
+
+
+def _error_kind(exc: BaseException) -> str:
+    """把异常归成一句短分类，状态栏标签宽度有限，只能用几个字"""
+    if isinstance(exc, requests.exceptions.Timeout):
+        return "请求超时"
+    if isinstance(exc, requests.exceptions.ConnectionError):
+        return "连接失败"
+    if isinstance(exc, requests.exceptions.HTTPError):
+        response = getattr(exc, "response", None)
+        code = getattr(response, "status_code", None)
+        if code in (401, 403):
+            return "鉴权失败"
+        if code == 404:
+            return "模型不存在"
+        if isinstance(code, int) and code >= 500:
+            return "服务错误"
+        return "请求失败"
+    if isinstance(exc, (ValueError, KeyError, IndexError, TypeError)):
+        return "响应异常"
+    return "未知错误"
+
+
+def record_error(exc: BaseException, context: str = "") -> TranslationError:
+    """记录并打印一条完整错误，返回同一份快照供调用方使用"""
+    global _last_error
+    kind = _error_kind(exc)
+    code = None
+    if isinstance(exc, requests.exceptions.HTTPError):
+        code = getattr(getattr(exc, "response", None), "status_code", None)
+    detail = f"{type(exc).__name__}: {exc}"
+    if code is not None:
+        detail = f"HTTP {code} · {detail}"
+    if context:
+        detail = f"{context}：{detail}"
+    _last_error = TranslationError(kind, detail)
+    error(detail)
+    return _last_error
+
+
+def record_error_message(kind: str, detail: str) -> TranslationError:
+    """记录一条没有异常对象的错误（例如模型返回空内容）"""
+    global _last_error
+    _last_error = TranslationError(kind, detail)
+    error(detail)
+    return _last_error
+
+
+def brief_error() -> str:
+    """状态栏用的短文案，前缀保证命中错误配色（含「失败」关键词）"""
+    if _last_error is None:
+        return "翻译失败"
+    return f"翻译失败：{_last_error.kind}"
+
+
+@dataclass(frozen=True)
 class ApiSettings:
     """构造翻译请求所需的配置快照"""
 
@@ -241,6 +317,7 @@ def parse_openai_stream_line(line: str) -> str | None:
 def translate_once(text: str, settings: ApiSettings, post: PostFunc = requests.post) -> str:
     """调用 LLM API 翻译，等全部生成完再返回；报错返回空串"""
     global _last_usage
+    clear_error()
     _last_usage = Usage()
     url, payload, headers = build_request(text, stream=False, settings=settings)
 
@@ -257,8 +334,10 @@ def translate_once(text: str, settings: ApiSettings, post: PostFunc = requests.p
             # Ollama 格式：response
             result_text = result.get("response", "").strip()
     except Exception as e:
-        error(f"翻译请求失败：{e}")
+        record_error(e, "翻译请求失败")
 
+    if result_text == "" and _last_error is None:
+        record_error_message("空响应", "模型返回了空内容")
     debug(f"请求完成，返回 {len(result_text)} 个字符")
     return result_text
 
@@ -274,6 +353,7 @@ def translate_stream(
     调用方提前结束迭代（如 break）时，生成器被关闭并断开连接
     """
     global _last_usage
+    clear_error()
     _last_usage = Usage()
     url, payload, headers = build_request(text, stream=True, settings=settings)
     parse_line = parse_openai_stream_line if settings.api_key else parse_ollama_stream_line

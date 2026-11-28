@@ -27,6 +27,7 @@ from config import (
     DEFAULT_CONFIG_PATH,
     DEFAULT_FONT_FAMILY,
     DEFAULT_FONT_SIZE,
+    DEFAULT_HINT_ERROR_DURATION_MS,
     GEN_PARAM_MAP,
     NON_EMPTY_KEYS,
     REQUIRED_KEYS,
@@ -87,6 +88,13 @@ RESULT_MAX_HEIGHT = config_data["tooltip_result_max_height"]
 
 RESTORE_CLIPBOARD = config_data["restore_clipboard"]
 
+# 状态栏文案与错误态保持时长（新热键会立即打断并保持为「翻译中」）
+HINT_WAITING = ui.HINT_WAITING_TEXT
+HINT_BUSY = ui.HINT_BUSY_TEXT
+HINT_NO_SELECTION = ui.HINT_NO_SELECTION_TEXT
+HINT_FAILURE = ui.HINT_FAILURE_TEXT
+HINT_ERROR_DURATION = config_data.get("hint_error_duration_ms", DEFAULT_HINT_ERROR_DURATION_MS)
+
 # 开：边翻译边显示；关：等整段翻完再一次性显示
 STREAM = config_data["stream"]
 
@@ -129,7 +137,7 @@ def on_activate() -> None:
 def on_quit() -> None:
     """退出热键触发时的回调函数"""
     info("正在退出...")
-    set_hint_message("正在退出...")
+    set_hint_message(ui.HINT_EXIT_TEXT)
     # 不能只用 sys.exit()（守护线程中只退出线程），用 os._exit 强制结束整个进程
     threading.Thread(target=lambda: (time.sleep(0.5), os._exit(0)), daemon=True).start()
 
@@ -278,8 +286,13 @@ def _ui_settings() -> ui.UiSettings:
     )
 
 
-def set_hint_message(msg: str) -> None:
-    ui.set_hint_message(msg)
+def set_hint_message(msg: str, hold_ms: int = 0, reset_to: str | None = None) -> None:
+    ui.set_hint_message(msg, hold_ms=hold_ms, reset_to=reset_to)
+
+
+def _show_error_hint() -> None:
+    """状态栏显示带原因的简略报错，到点自动回等待，可被下一次热键打断"""
+    set_hint_message(api.brief_error(), hold_ms=HINT_ERROR_DURATION, reset_to=HINT_WAITING)
 
 
 def _create_tooltip_window(x: int, y: int, w: int, h: int) -> tuple:
@@ -290,8 +303,8 @@ def _fit_tooltip_height(text_area, text_value: str, w: int, max_height: int) -> 
     return ui.fit_tooltip_height(text_area, text_value, w, max_height)
 
 
-def show_tooltip(text_value: str, w: int, h: int, mode) -> None:
-    ui.show_tooltip(text_value, w, h, mode, _ui_settings())
+def show_tooltip(text_value: str, w: int, h: int, mode, preserve_size: bool = False) -> None:
+    ui.show_tooltip(text_value, w, h, mode, _ui_settings(), preserve_size=preserve_size)
 
 
 def show_streaming_tooltip(chunks, w: int, h: int):
@@ -309,47 +322,61 @@ def show_startup_hint() -> None:
 
 def main() -> None:
     info("翻译热键触发")
-    set_hint_message("翻译中...")
+    api.clear_error()
+    set_hint_message(HINT_BUSY)
 
     selected = get_selected_text()
     if selected == "":
         warn("未获取到选中文本，翻译取消")
-        set_hint_message("未获取到文本")
-    else:
-        info(f"选中文本：{shorten(selected)}")
-        timer = Timer()
-        if STREAM:
-            # 流式：内容边到边显示；返回 None 表示用户中途关掉了弹窗
-            translation = show_streaming_tooltip(
-                translate_stream(selected), RESULT_MAX_WIDTH, RESULT_MAX_HEIGHT
-            )
-            if translation is None:
-                info("翻译已取消")
-            elif translation == "":
-                warn("翻译失败")
-                show_tooltip("翻译失败", 15, 1, "timed")
-            else:
-                report(timer, last_usage())
-        else:
-            translation = translate_with_llm(selected)
-            if translation == "":
-                warn("翻译失败")
-                show_tooltip("翻译失败", 15, 1, "timed")
-            else:
-                report(timer, last_usage())
-                show_tooltip(translation, RESULT_MAX_WIDTH, RESULT_MAX_HEIGHT, "persistent")
-                info("结果已显示")
+        # 没选到文本也是错误态，同样保持一段时间，而不是一闪而过
+        set_hint_message(HINT_NO_SELECTION, hold_ms=HINT_ERROR_DURATION, reset_to=HINT_WAITING)
+        return
 
-    info("等待快捷键...")
-    set_hint_message("等待快捷键...")
+    info(f"选中文本：{shorten(selected)}")
+    timer = Timer()
+    if STREAM:
+        # 流式：内容边到边显示；返回 None 表示用户中途关掉了弹窗
+        translation = show_streaming_tooltip(
+            translate_stream(selected), RESULT_MAX_WIDTH, RESULT_MAX_HEIGHT
+        )
+        if translation is None:
+            info("翻译已取消")
+            set_hint_message(HINT_WAITING)
+            return
+        # 只要接收过程出错，即使已经收到部分内容也按失败处理，不把半截译文当结果
+        if translation == "" or api.last_error() is not None:
+            warn("翻译失败")
+            show_tooltip(HINT_FAILURE, 15, 1, "timed", preserve_size=True)
+            _show_error_hint()
+            return
+        report(timer, last_usage())
+        set_hint_message(HINT_WAITING)
+        return
+
+    translation = translate_with_llm(selected)
+    if translation == "":
+        warn("翻译失败")
+        show_tooltip(HINT_FAILURE, 15, 1, "timed", preserve_size=True)
+        _show_error_hint()
+        return
+    report(timer, last_usage())
+    show_tooltip(translation, RESULT_MAX_WIDTH, RESULT_MAX_HEIGHT, "persistent")
+    info("结果已显示")
+    set_hint_message(HINT_WAITING)
 
 
 if __name__ == "__main__":
     # 提示框由 ui 模块内唯一的 Tk 线程创建，这里只投递建窗任务
     show_startup_hint()
 
-    # 仅一次，输出提示信息
-    info("等待快捷键...")
+    # 启动时告知当前生效的模型：控制台留完整信息，状态栏只放得下简称
+    info(f"当前模型：{ACTIVE_MODEL_NAME}（{ACTIVE_PLATFORM_NAME} / {MODEL_NAME}）")
+    set_hint_message(
+        f"模型 {shorten(ACTIVE_MODEL_NAME, limit=12)}",
+        hold_ms=HINT_ERROR_DURATION,
+        reset_to=HINT_WAITING,
+    )
+    info(HINT_WAITING)
 
     with keyboard.Listener(on_press=on_press, on_release=on_release) as listener:
         listener.join()

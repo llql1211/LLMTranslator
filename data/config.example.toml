@@ -19,6 +19,7 @@ tooltip_offset_y = 20
 tooltip_result_max_width = 36
 tooltip_result_max_height = 12
 tooltip_duration_ms = 1500
+hint_error_duration_ms = 3000  # 状态栏保持「翻译失败」的时长；下一次热键会立即打断
 # 译文弹窗字体与字号（磅），重启后生效；字体名填本机已安装的字体
 tooltip_font_family = "Microsoft YaHei"
 tooltip_font_size = 11           # 建议 6~72

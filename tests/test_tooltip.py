@@ -465,3 +465,71 @@ def test_light_hint_always_has_white_background(message):
 def test_dark_hint_uses_dark_palette():
     assert ui._hint_style("翻译中...", "dark") == ui._HINT_STYLES["dark"]["busy"]
     assert ui._hint_style("等待快捷键...", "dark") == ui._HINT_STYLES["dark"]["idle"]
+
+
+def test_error_tooltip_keeps_existing_window_size(monkeypatch):
+    """流式失败写错误文案时复用原窗口，宽高与位置都保持不变"""
+
+    class ErrorText:
+        def __init__(self):
+            self.width, self.height = 31, 5
+            self.value = "半截译文"
+            self.config_calls = []
+
+        def config(self, **kwargs):
+            self.config_calls.append(kwargs)
+            if "width" in kwargs:
+                self.width = kwargs["width"]
+            if "height" in kwargs:
+                self.height = kwargs["height"]
+
+        def delete(self, _start, _end):
+            self.value = ""
+
+        def insert(self, _index, text):
+            self.value += text
+
+        def winfo_exists(self):
+            return True
+
+    class ErrorRoot:
+        def __init__(self):
+            self.geometry_calls = []
+            self.after_calls = []
+
+        def winfo_exists(self):
+            return True
+
+        def geometry(self, value):
+            self.geometry_calls.append(value)
+
+        def lift(self):
+            pass
+
+        def after(self, ms, fn):
+            self.after_calls.append((ms, fn))
+
+        def after_cancel(self, _handle):
+            pass
+
+        def bind(self, *_args):
+            pass
+
+    root, text = ErrorRoot(), ErrorText()
+    monkeypatch.setattr(ui, "_TOOLTIP_ROOT", root)
+    monkeypatch.setattr(ui, "_TOOLTIP_TEXT", text)
+    monkeypatch.setattr(ui, "_TOOLTIP_CLEANUP", None)
+    monkeypatch.setattr(ui, "_TOOLTIP_GEN", 0)
+    monkeypatch.setattr(ui, "run_in_tk", lambda task, wait=False: task())
+    monkeypatch.setattr(ui, "tooltip_position", lambda *_args: (10, 20))
+    settings = ui.UiSettings("#FFFFE0", "#000000", 20, 20, 1500, "Microsoft YaHei", 11)
+
+    ui.show_tooltip("翻译失败", 15, 1, "timed", settings, preserve_size=True)
+
+    assert root.geometry_calls == []
+    assert text.config_calls == []
+    assert (text.width, text.height) == (31, 5)
+
+    # 延迟写入执行后只替换文本，不触碰尺寸
+    root.after_calls[0][1]()
+    assert text.value == "翻译失败"

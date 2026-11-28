@@ -51,6 +51,9 @@ DEFAULT_FONT_SIZE = 11
 FONT_SIZE_MIN = 6
 FONT_SIZE_MAX = 72
 
+# 右上角状态栏保持错误文案的时长；新热键会立刻打断，0 表示不保持
+DEFAULT_HINT_ERROR_DURATION_MS = 3000
+
 # 生成参数：配置项名 → Ollama 原生格式对应的 options 字段名
 GEN_PARAM_MAP = {
     "temperature": "temperature",
@@ -188,6 +191,10 @@ def load_config(path: str | None = None) -> dict:
         raise ConfigError(
             f"tooltip_font_size 必须是 {FONT_SIZE_MIN}~{FONT_SIZE_MAX} 的整数：{font_size!r}"
         )
+
+    hint_error_ms = config.get("hint_error_duration_ms", DEFAULT_HINT_ERROR_DURATION_MS)
+    if isinstance(hint_error_ms, bool) or not isinstance(hint_error_ms, int) or hint_error_ms < 0:
+        raise ConfigError(f"hint_error_duration_ms 必须是非负整数：{hint_error_ms!r}")
 
     if "platforms" not in config and "models" not in config:
         # 兼容旧格式：API 字段直接写在顶层

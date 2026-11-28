@@ -59,6 +59,7 @@ pixi run config set-key paratera          # 省略值时从标准输入读取，
 | `tooltip_result_max_width` | 结果弹窗宽度（字符数） | `36` |
 | `tooltip_result_max_height` | 结果弹窗高度（行数），超出后内部滚动 | `12` |
 | `tooltip_duration_ms` | 错误提示弹窗自动关闭时间（毫秒） | `1500` |
+| `hint_error_duration_ms` | 状态栏保持「翻译失败」等错误文案的时长（毫秒），下一次热键会立即打断；`0` 表示不保持 | `3000` |
 | `tooltip_font_family` | 译文弹窗字体名（本机已安装的字体） | `Microsoft YaHei` |
 | `tooltip_font_size` | 译文弹窗字号（磅），须为 6~72 的整数 | `11` |
 | `restore_clipboard` | 是否恢复翻译前的剪贴板内容 | `false` |
