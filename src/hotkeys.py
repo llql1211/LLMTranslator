@@ -33,3 +33,20 @@ def matches_key(key: object, expected_char: str) -> bool:
     if vk is None:
         return False
     return vk == ord(expected_char.upper())
+
+
+def is_same_key(a: object, b: object) -> bool:
+    """
+    判断两个按键事件是否来自同一个物理键。
+
+    不能用 pynput 的 ``KeyCode.__eq__``：它在双方都有 char 时只比 char，
+    而 Shift+字母按下/松开时的 char 可能是 'E' / 'e'（取文本时合成释放
+    Shift 也会改变键盘状态），同一物理键会被误判为不同。这里优先按 VK 比较。
+    """
+    if a is None or b is None:
+        return a is b
+    a_vk = getattr(a, 'vk', None)
+    b_vk = getattr(b, 'vk', None)
+    if a_vk is not None and b_vk is not None:
+        return a_vk == b_vk
+    return a == b

@@ -123,6 +123,7 @@ signal.signal(signal.SIGINT, handler)
 # --------------------------------------------------------------------------
 
 _matches_key = hotkeys.matches_key
+_is_same_key = hotkeys.is_same_key
 
 HOTKEY_TRANSLATE_MODS, HOTKEY_TRANSLATE_KEY = parse_hotkey(HOTKEY_TRANSLATE)
 HOTKEY_QUIT_MODS, HOTKEY_QUIT_KEY = parse_hotkey(HOTKEY_QUIT)
@@ -199,7 +200,7 @@ def on_release(key: keyboard.Key | keyboard.KeyCode | None) -> None:
     try:
         # 松开触发键后才允许下一次触发，长按时不会连发
         for slot, pressed_key in list(_pressed_trigger_keys.items()):
-            if pressed_key == key:
+            if _is_same_key(pressed_key, key):
                 del _pressed_trigger_keys[slot]
 
         if key in (keyboard.Key.ctrl, keyboard.Key.ctrl_l, keyboard.Key.ctrl_r):

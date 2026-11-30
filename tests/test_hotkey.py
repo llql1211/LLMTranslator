@@ -84,6 +84,26 @@ def test_matches_key_rejects_special_keys(app):
     assert not app._matches_key(None, "e")
 
 
+# ===== is_same_key =====
+
+
+def test_is_same_key_uses_vk_despite_different_char(app):
+    """Shift 改变 char 不影响「同一物理键」的判断"""
+    assert app._is_same_key(
+        KeyCode.from_vk(ord("E"), char="E"), KeyCode.from_vk(ord("E"), char="e")
+    )
+    assert not app._is_same_key(
+        KeyCode.from_vk(ord("E"), char="e"), KeyCode.from_vk(ord("Q"), char="q")
+    )
+
+
+def test_is_same_key_falls_back_to_equality_without_vk(app):
+    """没有 VK 的按键退化为对象相等比较"""
+    assert app._is_same_key(Key.ctrl, Key.ctrl)
+    assert not app._is_same_key(Key.ctrl, Key.shift)
+    assert app._is_same_key(None, None)
+
+
 # ===== on_press / on_release 状态机 =====
 
 
@@ -224,4 +244,30 @@ def test_debounce_window_and_release(app, spawn, reset_mods, monkeypatch):
     app.on_release(key)
     clock["now"] = 100.4
     app.on_press(key)
+    assert spawn == [app.on_activate, app.on_activate]
+
+
+def test_release_with_different_char_clears_slot(app, spawn, reset_mods, monkeypatch):
+    """真实 pynput 事件里 Shift+字母的按下/松开 char 不同（E/e），不能因此卡死去抖槽"""
+    clock = {"now": 100.0}
+    monkeypatch.setattr(
+        app,
+        "time",
+        SimpleNamespace(monotonic=lambda: clock["now"], sleep=lambda _s: None),
+    )
+    app.on_press(Key.ctrl)
+    app.on_press(Key.shift)
+
+    # Shift 还按着时 pynput 把主键翻成 'E'；取文本时程序合成释放了 Shift，
+    # 真正松开主键时事件变成 'e'。pynput 的 KeyCode.__eq__ 只比 char，两者不相等。
+    pressed = KeyCode.from_vk(ord("E"), char="E")
+    released = KeyCode.from_vk(ord("E"), char="e")
+    assert pressed != released
+
+    app.on_press(pressed)
+    assert spawn == [app.on_activate]
+
+    app.on_release(released)
+    clock["now"] = 100.5
+    app.on_press(pressed)
     assert spawn == [app.on_activate, app.on_activate]

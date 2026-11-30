@@ -44,6 +44,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/lang/zh-CN/
 - 英文单词被从中间拆到下一行的问题：改为按字体宽度自行折行，中文按字断行、英文单词整体换行，已显示的行冻结不再重排
 - 流式刷新改为增量追加，不再整段删光重插；仅在视口原本停在底部时自动跟随，用户滚上去读旧内容时不会被拽回
 - 修复偶发的「Tcl_AsyncDelete: async handler deleted by the wrong thread」报错闪退：所有 Tkinter 窗口改由同一个常驻线程创建与销毁，其它线程通过队列投递 UI 操作
+- 修复热键有时要连按两次才触发的问题：去抖槽原先按 pynput 按键对象的 `char` 比较，Shift+字母按下/松开时 `char` 不同（`E`/`e`）导致槽位清不掉、后续热键被吞，现在按虚拟键码（VK）比较
 
 ## [0.3.0] - 2026-11-26
 
