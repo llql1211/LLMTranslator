@@ -21,6 +21,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/lang/zh-CN/
 
 ## [未发布]
 
+## [0.3.1] - 2026-11-30
+
 ### Added
 
 - 启动时在控制台打印当前生效的平台与模型配置，右上角状态栏同步显示模型简称
@@ -80,5 +82,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/lang/zh-CN/
 
 - 显式设置 `theme` 后，旧颜色字段仍覆盖浅色模式配色的问题
 
-[未发布]: <https://github.com/llql1211/LLMTranslator/compare/v0.3.0...HEAD>
+[未发布]: <https://github.com/llql1211/LLMTranslator/compare/v0.3.1...HEAD>
+[0.3.1]: <https://github.com/llql1211/LLMTranslator/compare/v0.3.0...v0.3.1>
 [0.3.0]: <https://github.com/llql1211/LLMTranslator/compare/v0.2.0...v0.3.0>
