@@ -42,6 +42,7 @@ from config import (
     DEFAULT_CONFIG_PATH,
     DEFAULT_FONT_FAMILY,
     DEFAULT_FONT_SIZE,
+    DEFAULT_FORMULA_STYLE,
     DEFAULT_HINT_ERROR_DURATION_MS,
     DEFAULT_HOTKEY_OCR,
     DEFAULT_OCR_IMAGE_QUALITY,
@@ -83,6 +84,8 @@ MODEL_NAME = active_model["model_name"]
 TARGET_LANG = config_data["target_lang"]
 # 模型未写提示词时，用顶层默认提示词兜底
 PROMPT_TEMPLATE = active_model.get("prompt_template") or config_data["prompt_template"]
+# 译文公式排版：默认让模型输出 ε、a/b 这类可直接阅读的符号
+FORMULA_STYLE = config_data.get("formula_style", DEFAULT_FORMULA_STYLE)
 
 # 模型自定义的额外请求字段（如关闭 thinking），仅 OpenAI 兼容格式生效
 EXTRA_BODY = active_model.get("extra_body", {})
@@ -378,6 +381,7 @@ def _api_settings() -> api.ApiSettings:
         generation_params=GENERATION_PARAMS,
         extra_params=EXTRA_BODY,
         include_stream_usage=STREAM_INCLUDE_USAGE,
+        formula_style=FORMULA_STYLE,
     )
 
 

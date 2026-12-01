@@ -223,6 +223,21 @@ def test_stream_prompt_uses_configured_template(app, stream_post, monkeypatch):
     assert stream_post.calls[0].payload["prompt"] == "把 hello 翻译成 Chinese"
 
 
+def test_stream_symbolizes_formula_across_chunks(app, stream_post, monkeypatch):
+    """公式被拆到多个分块时，缓冲到数学环境完整后再转换"""
+    monkeypatch.setattr(app, "API_KEY", "")
+    stream_post.response = FakeStreamResponse(
+        ndjson(
+            {"response": "结果为 $"},
+            {"response": r"\frac{1}{\sqrt"},
+            {"response": r"{2}}$" + "\n"},
+            {"response": "结束\n"},
+        )
+    )
+
+    assert list(app.translate_stream("hello")) == ["结果为 1/√2\n", "结束\n"]
+
+
 # ===== 连接关闭 =====
 
 

@@ -11,7 +11,8 @@ from urllib.parse import urljoin
 
 import requests
 
-from config import GEN_PARAM_MAP
+import formula
+from config import DEFAULT_FORMULA_STYLE, GEN_PARAM_MAP
 from logger import Usage, debug, error
 
 MAX_REDIRECTS = 5
@@ -161,6 +162,8 @@ class ApiSettings:
     extra_params: dict[str, Any]
     # OpenAI 流式请求是否要求服务端在末帧返回 usage 统计
     include_stream_usage: bool = True
+    # unicode 对译文做本地符号化转换；latex 保持模型原始输出
+    formula_style: str = DEFAULT_FORMULA_STYLE
 
 
 def chat_completions_url(base_url: str) -> str:
@@ -483,6 +486,9 @@ def translate_once(
         if cancel is None or not cancel.cancelled:
             record_error(e, "翻译请求失败")
 
+    if result_text and settings.formula_style == "unicode":
+        result_text = formula.symbolize(result_text)
+
     if result_text == "" and _last_error is None and (cancel is None or not cancel.cancelled):
         record_error_message("空响应", "模型返回了空内容")
     debug(f"请求完成，返回 {len(result_text)} 个字符")
@@ -515,6 +521,19 @@ def translate_stream(
     if cancel is not None:
         cancel.attach(response)
     latest = Usage()
+    buffer = ""
+    symbolize = settings.formula_style == "unicode"
+
+    def emit(segment: str) -> str | None:
+        converted = formula.symbolize(segment)
+        if not converted:
+            return None
+        if converted == segment:
+            # 没有公式时 symbolize 原样返回，换行已在其中
+            return converted
+        # 有转换时 symbolize 会 strip，分段显示用的换行在这里补回
+        return converted + segment[len(segment.rstrip("\n")):]
+
     try:
         if cancel is not None and cancel.cancelled:
             return
@@ -531,7 +550,21 @@ def translate_stream(
                 latest = usage
             chunk = parse_line(line)
             if chunk:
-                yield chunk
+                if not symbolize:
+                    yield chunk
+                    continue
+                # 普通文本立即显示；只有公式还没收全时才攒着
+                buffer += chunk
+                if formula.is_pending(buffer):
+                    continue
+                out = emit(buffer)
+                buffer = ""
+                if out:
+                    yield out
+        if symbolize and buffer:
+            out = emit(buffer)
+            if out:
+                yield out
     finally:
         # 被取消的旧轮不再写统计，避免覆盖新一轮的用量
         if cancel is None or not cancel.cancelled:

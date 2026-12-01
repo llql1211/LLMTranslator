@@ -258,3 +258,34 @@ def test_prompt_uses_configured_template(make_app, build_config, monkeypatch):
     app.translate_with_llm("hello")
 
     assert state.calls[0].payload["prompt"] == "[Japanese] <<hello>>"
+
+
+def test_prompt_has_no_formula_instruction(app, post):
+    """提示词里不再追加公式格式说明，避免模型把它复述进译文"""
+    post.response = FakeResponse({"response": "你好"})
+
+    app.translate_with_llm("hello")
+
+    assert post.calls[0].payload["prompt"] == "把 hello 翻译成 Chinese"
+
+
+def test_translation_is_symbolized(app, post):
+    """默认把译文里的 LaTeX 转成可读文本"""
+    post.response = FakeResponse({"response": r"幅频响应为 $|H(j\omega)|=\frac{1}{\sqrt{2}}$"})
+
+    assert app.translate_with_llm("hello") == "幅频响应为 |H(jω)|=1/√2"
+
+
+def test_formula_style_latex_keeps_raw_output(make_app, build_config, monkeypatch):
+    """设为 latex 时不做本地转换，模型输出原样返回"""
+    app = make_app(build_config(formula_style="latex"))
+    raw = r"$|H(j\omega)|=\frac{1}{\sqrt{2}}$"
+    state = SimpleNamespace(calls=[], response=FakeResponse({"response": raw}))
+
+    def fake_post(url, json=None, headers=None, timeout=None, **kwargs):
+        state.calls.append(SimpleNamespace(url=url, payload=json))
+        return state.response
+
+    monkeypatch.setattr(app, "requests", SimpleNamespace(post=fake_post))
+
+    assert app.translate_with_llm("hi") == raw

@@ -5,6 +5,8 @@
 
 target_lang = "Chinese"
 prompt_template = "将以下文本翻译为 {target_lang}，注意只需要输出翻译后的结果，不要额外解释：{input_text}"
+# 公式排版：unicode（默认）把译文里的 LaTeX 转成 ε、a/b、√ 等可读文本；latex 保留原样
+formula_style = "unicode"
 stream = true
 stream_include_usage = true  # OpenAI 流式请求统计 token；服务端不支持 stream_options 时改为 false
 

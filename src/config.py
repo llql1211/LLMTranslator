@@ -59,6 +59,10 @@ NON_EMPTY_KEYS = ("base_url", "model_name")
 # 界面主题：light 用便签黄弹窗 + 白底提示框，dark 用深灰弹窗 + 深色提示框
 THEME_VALUES = ("light", "dark")
 
+# 译文公式排版：unicode 追加提示词让模型输出可读符号，latex 保留模型原始输出
+FORMULA_STYLE_VALUES = ("unicode", "latex")
+DEFAULT_FORMULA_STYLE = "unicode"
+
 # 译文弹窗字体与字号（磅）：旧配置未写时沿用原内置值，字号范围避免误填后弹窗不可用
 DEFAULT_FONT_FAMILY = "Microsoft YaHei"
 DEFAULT_FONT_SIZE = 11
@@ -257,6 +261,12 @@ def load_config(path: str | None = None) -> dict:
 
     if config.get("theme", "light") not in THEME_VALUES:
         raise ConfigError(f"theme 只能是 light 或 dark：{config.get('theme')!r}")
+
+    formula_style = config.get("formula_style", DEFAULT_FORMULA_STYLE)
+    if formula_style not in FORMULA_STYLE_VALUES:
+        raise ConfigError(
+            f"formula_style 只能是 {' 或 '.join(FORMULA_STYLE_VALUES)}：{formula_style!r}"
+        )
 
     font_family = config.get("tooltip_font_family", DEFAULT_FONT_FAMILY)
     if not isinstance(font_family, str) or not font_family.strip():

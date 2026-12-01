@@ -108,6 +108,24 @@ def test_theme_is_optional(tmp_path, build_config):
     assert "theme" not in config
 
 
+@pytest.mark.parametrize("value", ["mathml", "Unicode", 1, True])
+def test_invalid_formula_style_is_rejected(tmp_path, build_config, value):
+    """formula_style 只接受 unicode / latex"""
+    path = write(tmp_path / "config.toml", build_config(formula_style=value))
+
+    with pytest.raises(main.ConfigError) as exc:
+        main.load_config(path)
+
+    assert "formula_style" in str(exc.value)
+
+
+def test_formula_style_is_optional(make_app, build_config, missing):
+    """旧配置没写 formula_style 时默认用 Unicode 符号"""
+    app = make_app(build_config(formula_style=missing))
+
+    assert app.FORMULA_STYLE == "unicode"
+
+
 @pytest.mark.parametrize(
     "family",
     ["", "   ", 123, True],
@@ -253,6 +271,14 @@ def test_example_config_declares_ocr_fields():
     assert example["ocr_request_timeout_s"] == main.DEFAULT_OCR_REQUEST_TIMEOUT_S
     assert example["ocr_selection_timeout_s"] == main.DEFAULT_OCR_SELECTION_TIMEOUT_S
     assert example["ocr_temperature"] == main.DEFAULT_OCR_TEMPERATURE
+
+
+def test_example_config_declares_formula_style():
+    """模板给出公式排版开关，值与代码默认一致"""
+    with open(EXAMPLE_CONFIG_PATH, "rb") as f:
+        example = tomllib.load(f)
+
+    assert example["formula_style"] == main.DEFAULT_FORMULA_STYLE
 
 
 def test_example_config_declares_font_settings():

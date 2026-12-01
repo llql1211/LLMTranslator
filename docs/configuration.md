@@ -44,6 +44,7 @@ pixi run config set-key paratera          # 省略值时从标准输入读取，
 | `active_translate_model` | 用于「选中文本翻译」的模型名，留空则用第一个模型 | `example-cloud` |
 | `target_lang` | 目标语言 | `Chinese` |
 | `prompt_template` | 默认提示词，模型未单独写时用它兜底 | 见模板 |
+| `formula_style` | 译文公式排版：`unicode` 把译文里的 LaTeX 转成 ε、a/b、√ 等可读文本；`latex` 保留原样 | `unicode` |
 | `theme` | `light` / `dark` | `light` |
 | `stream` | 是否边翻译边显示 | `true` |
 | `stream_include_usage` | OpenAI 流式请求是否请求末帧返回 token 统计；服务端不支持 `stream_options` 时设为 `false` | `true` |
@@ -78,6 +79,14 @@ pixi run config set-key paratera          # 省略值时从标准输入读取，
 - `tooltip_font_family` 填字体名，例如 `"Microsoft YaHei"`、`"Consolas"`、`"Noto Sans CJK SC"`；本机没有该字体时由 Tk 回退，换字体需重启程序。
 - `tooltip_font_size` 填整数磅值，允许 6~72，默认 11；同样需重启后生效。
 - 只对译文弹窗生效，右上角状态提示框的字体不受影响。旧配置没写这两项时沿用内置默认值。
+
+## 公式排版
+
+- `formula_style = "unicode"`（默认）：译文返回后由本地代码把 LaTeX 转成可读文本，例如希腊字母写 ε、α、ω，分式写成 1/2，根号写成 √x，上下标写成 x_i，并去掉 `$`、`$$` 定界符。同时会删掉模型偶尔复述进译文的「格式要求」段落。
+- 转换只替换认识的 LaTeX 命令，未知命令原样保留，尽量不误伤代码、路径或原文里的反斜杠。提示词里不追加任何公式格式说明，避免模型把说明当正文翻译。
+- `formula_style = "latex"`：不做转换，模型输出什么就显示什么。适合把译文贴进支持 LaTeX 的文档（论文、Obsidian 等）。
+- 流式输出下，公式会缓冲到 `$...$` / `$$...$$` 闭合后再转换输出，不会把半截公式显示出来。
+- 嵌套分式、矩阵等复杂公式转出的纯文本可能不够美观；这类场景建议保留 `latex`。改完需重启程序。
 
 ## 深浅模式
 
