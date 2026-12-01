@@ -35,6 +35,7 @@ python src/cli.py show                 # 命令行配置
 | `src/api.py` | 请求构造、重定向处理、token 统计提取与翻译调用 |
 | `src/text.py` | 选中文本的清洗 |
 | `src/clipboard.py` | 模拟 Ctrl+C 读取剪贴板 |
+| `src/capture.py` | 屏幕快照、区域裁剪与内存图像编码 |
 | `src/hotkeys.py` | 热键解析与按键匹配 |
 | `src/ui.py` | Tkinter 弹窗、状态提示框、流式增量显示 |
 | `src/logger.py` | 统一日志格式、计时与 token 用量统计 |

@@ -255,10 +255,15 @@ def show_config(path: str) -> None:
                 print(f"  {field} = {_format_value(value, field)}")
             print()
 
-    active = config.resolve_active_model(cfg)
+    translate = config.resolve_active_model(cfg)
     print(
-        f"当前生效：模型 {active['name']}"
-        f"（平台 {active['platform']}，模型名 {active['model_name']}）"
+        f"当前翻译模型：{translate['name']}"
+        f"（平台 {translate['platform']}，模型名 {translate['model_name']}）"
+    )
+    ocr = config.resolve_model(cfg, cfg.get("active_ocr_model", ""))
+    print(
+        f"当前 OCR 模型：{ocr['name']}"
+        f"（平台 {ocr['platform']}，模型名 {ocr['model_name']}）"
     )
 
     print(f"\n密钥文件：{credentials.resolve_credentials_path()}")

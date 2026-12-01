@@ -5,6 +5,8 @@ from __future__ import annotations
 import os
 import tomllib
 
+import preset
+
 # src/config.py 的上两级即为项目根目录
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DEFAULT_CONFIG_PATH = os.path.join(BASE_DIR, "data", "config.toml")
@@ -39,6 +41,18 @@ PLATFORM_REQUIRED_KEYS = ("name", "base_url")
 # 模型的必填字段；platform 指向平台名称，prompt_template 可选
 MODEL_REQUIRED_KEYS = ("name", "platform", "model_name")
 
+# resolve_model 输出的标准字段；模型条目里的其他键会作为 preset 选项透传
+RESOLVED_MODEL_KEYS = (
+    "name",
+    "platform",
+    "base_url",
+    "api_key",
+    "model_name",
+    "prompt_template",
+    "extra_body",
+    "preset",
+)
+
 # 必填且不能为空的字段
 NON_EMPTY_KEYS = ("base_url", "model_name")
 
@@ -53,6 +67,31 @@ FONT_SIZE_MAX = 72
 
 # 右上角状态栏保持错误文案的时长；新热键会立刻打断，0 表示不保持
 DEFAULT_HINT_ERROR_DURATION_MS = 3000
+
+# OCR 默认值：全部可选，配置文件不写这些项也能正常启动
+DEFAULT_HOTKEY_OCR = "<ctrl>+<shift>+r"
+DEFAULT_OCR_RECOGNITION_PROMPT = (
+    "请逐字转录图片中的全部文字，保留原有换行与段落结构。"
+    "只输出识别出的文字，不要解释、不要翻译、不要添加任何前后缀。"
+)
+DEFAULT_OCR_MAX_IMAGE_SIDE = 2048
+DEFAULT_OCR_IMAGE_QUALITY = 85
+DEFAULT_OCR_REQUEST_TIMEOUT_S = 120
+DEFAULT_OCR_SELECTION_TIMEOUT_S = 30
+# 设为 -1 表示不向 OCR 请求发送 temperature（部分推理模型不接受该字段）
+DEFAULT_OCR_TEMPERATURE = 0.0
+OCR_TEMPERATURE_MIN = -1.0
+OCR_TEMPERATURE_MAX = 2.0
+
+# 改名后不再兼容旧键：检出旧键时给出明确的迁移提示，避免静默使用旧值或默认行为
+RENAMED_KEYS = {
+    "active_model": "active_translate_model",
+    "ocr_model": "active_ocr_model",
+    "ocr_prompt": "ocr_recognition_prompt",
+    "ocr_show_source": "ocr_show_recognized_text",
+    "ocr_timeout_s": "ocr_request_timeout_s",
+    "ocr_region_timeout_s": "ocr_selection_timeout_s",
+}
 
 # 生成参数：配置项名 → Ollama 原生格式对应的 options 字段名
 GEN_PARAM_MAP = {
@@ -85,11 +124,15 @@ def _check_table_array(config: dict, key: str, required: tuple[str, ...]) -> lis
     for index, item in enumerate(items):
         if not isinstance(item, dict):
             raise ConfigError(f"{key}[{index}] 必须是一个配置表")
-        missing = [field for field in required if field not in item]
+        # 指定了 preset 的模型由 preset 决定请求目标，model_name 既可不写也可为空
+        relaxed = ("model_name",) if item.get("preset") else ()
+        missing = [field for field in required if field not in item and field not in relaxed]
         if missing:
             raise ConfigError(f"{key}[{index}] 缺少必要项：{', '.join(missing)}")
         for field in NON_EMPTY_KEYS:
             if field in item and not item[field]:
+                if field in relaxed:
+                    continue
                 raise ConfigError(f"{key}[{index}] 的 {field} 不能为空")
         name = item["name"]
         if name in seen:
@@ -98,9 +141,9 @@ def _check_table_array(config: dict, key: str, required: tuple[str, ...]) -> lis
     return items
 
 
-def resolve_active_model(config: dict) -> dict:
+def resolve_model(config: dict, name: str | None = None) -> dict:
     """
-    返回当前生效的模型配置，合并其依赖的平台配置
+    按模型名返回其配置，合并依赖的平台配置；name 为空时等价于 resolve_active_model
 
     统一返回含 name/platform/base_url/api_key/model_name 的字典；
     模型未写 prompt_template 时不补默认值，由调用方用全局默认提示词兜底。
@@ -126,25 +169,56 @@ def resolve_active_model(config: dict) -> dict:
             raise ConfigError(f"模型 {model['name']} 引用了不存在的平台：{model['platform']}")
         if "extra_body" in model and not isinstance(model["extra_body"], dict):
             raise ConfigError(f"模型 {model['name']} 的 extra_body 必须是键值表")
+        _check_model_preset(model)
 
-    active = config.get("active_model")
-    if active:
-        selected = next((m for m in models if m["name"] == active), None)
+    if name:
+        selected = next((m for m in models if m["name"] == name), None)
         if selected is None:
-            raise ConfigError(f"active_model 指向不存在的模型：{active}")
+            raise ConfigError(f"指定的模型不存在：{name}")
     else:
-        selected = models[0]
+        active = config.get("active_translate_model")
+        if active:
+            selected = next((m for m in models if m["name"] == active), None)
+            if selected is None:
+                raise ConfigError(f"active_translate_model 指向不存在的模型：{active}")
+        else:
+            selected = models[0]
 
     platform = platform_by_name[selected["platform"]]
+    # 标准字段之外的键按约定作为 preset 选项透传，例如 purpose
+    preset_options = {
+        key: value for key, value in selected.items() if key not in RESOLVED_MODEL_KEYS
+    }
     return {
         "name": selected["name"],
         "platform": platform["name"],
         "base_url": platform["base_url"],
         "api_key": platform.get("api_key", ""),
-        "model_name": selected["model_name"],
+        "model_name": selected.get("model_name", ""),
         **({"prompt_template": selected["prompt_template"]} if "prompt_template" in selected else {}),
         **({"extra_body": selected["extra_body"]} if "extra_body" in selected else {}),
+        **({"preset": selected["preset"]} if "preset" in selected else {}),
+        **({"preset_options": preset_options} if preset_options else {}),
     }
+
+
+def _check_model_preset(model: dict) -> None:
+    """校验模型条目里的 preset：必须是字符串，且对应文件存在"""
+    name = model.get("preset", "")
+    if not name:
+        return
+    if not isinstance(name, str):
+        raise ConfigError(f"模型 {model['name']} 的 preset 必须是字符串：{name!r}")
+    path = preset.preset_path(name, BASE_DIR)
+    if not os.path.isfile(path):
+        available = preset.available_presets(BASE_DIR)
+        hint = f"，可用：{', '.join(available)}" if available else ""
+        raise ConfigError(f"模型 {model['name']} 引用了不存在的 preset：{name}{hint}")
+
+
+def resolve_active_model(config: dict) -> dict:
+    """返回当前生效的模型配置（name 为空时的默认选择）"""
+    return resolve_model(config)
 
 
 def load_config(path: str | None = None) -> dict:
@@ -167,6 +241,12 @@ def load_config(path: str | None = None) -> dict:
             config = tomllib.load(f)
     except tomllib.TOMLDecodeError as e:
         raise ConfigError(f"配置文件解析失败：{config_path}\n{e}") from e
+
+    obsolete = [f"{old} → {new}" for old, new in RENAMED_KEYS.items() if old in config]
+    if obsolete:
+        raise ConfigError(
+            "配置项已改名，请更新配置文件：\n    " + "\n    ".join(obsolete)
+        )
 
     missing = [k for k in REQUIRED_KEYS if k not in config]
     if missing:
@@ -210,4 +290,66 @@ def load_config(path: str | None = None) -> dict:
         # 选模型时一并校验平台与模型配置
         resolve_active_model(config)
 
+    _validate_ocr_config(config)
     return config
+
+
+def _validate_ocr_config(config: dict) -> None:
+    """校验 OCR 相关可选配置：留空即用默认值，写错则尽早报错"""
+    hotkey = config.get("hotkey_ocr", DEFAULT_HOTKEY_OCR)
+    if not isinstance(hotkey, str) or not hotkey.strip():
+        raise ConfigError(f"hotkey_ocr 必须是非空字符串：{hotkey!r}")
+
+    def normalized(value: str) -> str:
+        return "".join(part.strip().strip("<>") for part in value.lower().split("+"))
+
+    if normalized(hotkey) in {
+        normalized(config.get("hotkey_translate", "")),
+        normalized(config.get("hotkey_quit", "")),
+    }:
+        raise ConfigError("hotkey_ocr 不能与 hotkey_translate 或 hotkey_quit 相同")
+
+    active_ocr_model = config.get("active_ocr_model", "")
+    if not isinstance(active_ocr_model, str):
+        raise ConfigError(f"active_ocr_model 必须是字符串：{active_ocr_model!r}")
+    if active_ocr_model and "models" in config:
+        resolve_model(config, active_ocr_model)
+
+    prompt = config.get("ocr_recognition_prompt", DEFAULT_OCR_RECOGNITION_PROMPT)
+    if not isinstance(prompt, str):
+        raise ConfigError(f"ocr_recognition_prompt 必须是字符串：{prompt!r}")
+
+    side = config.get("ocr_max_image_side", DEFAULT_OCR_MAX_IMAGE_SIDE)
+    if isinstance(side, bool) or not isinstance(side, int) or side < 64:
+        raise ConfigError(f"ocr_max_image_side 必须是不小于 64 的整数：{side!r}")
+
+    quality = config.get("ocr_image_quality", DEFAULT_OCR_IMAGE_QUALITY)
+    if isinstance(quality, bool) or not isinstance(quality, int) or not 1 <= quality <= 100:
+        raise ConfigError(f"ocr_image_quality 必须是 1~100 的整数：{quality!r}")
+
+    show_recognized = config.get("ocr_show_recognized_text", False)
+    if not isinstance(show_recognized, bool):
+        raise ConfigError(f"ocr_show_recognized_text 必须是布尔值：{show_recognized!r}")
+
+    timeout = config.get("ocr_request_timeout_s", DEFAULT_OCR_REQUEST_TIMEOUT_S)
+    if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or timeout <= 0:
+        raise ConfigError(f"ocr_request_timeout_s 必须是正数：{timeout!r}")
+
+    selection_timeout = config.get("ocr_selection_timeout_s", DEFAULT_OCR_SELECTION_TIMEOUT_S)
+    if (
+        isinstance(selection_timeout, bool)
+        or not isinstance(selection_timeout, (int, float))
+        or selection_timeout <= 0
+    ):
+        raise ConfigError(f"ocr_selection_timeout_s 必须是正数：{selection_timeout!r}")
+
+    temperature = config.get("ocr_temperature", DEFAULT_OCR_TEMPERATURE)
+    if (
+        isinstance(temperature, bool)
+        or not isinstance(temperature, (int, float))
+        or not OCR_TEMPERATURE_MIN <= temperature <= OCR_TEMPERATURE_MAX
+    ):
+        raise ConfigError(
+            f"ocr_temperature 必须是 {OCR_TEMPERATURE_MIN}~{OCR_TEMPERATURE_MAX} 的数字："
+            f"{temperature!r}"
+        )

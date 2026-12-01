@@ -15,20 +15,41 @@ import time
 import tkinter
 from dataclasses import dataclass, field
 
+# DPI 感知必须在 pyautogui / pynput 导入之前设置：它们 import 时就会锁定进程模式，
+# 之后再设置无效。统一用物理像素，避免混合缩放多屏时快照与鼠标坐标错位。
+if sys.platform == "win32":
+    try:
+        import ctypes
+
+        ctypes.windll.shcore.SetProcessDpiAwarenessContext(-4)  # Per-Monitor V2
+    except Exception:
+        try:
+            ctypes.windll.user32.SetProcessDPIAware()
+        except Exception:
+            pass
+
 import pyautogui
 from pynput import keyboard, mouse
 import pyperclip
 import requests
 
-import api, clipboard, credentials, hotkeys, text, ui
+import api, capture, clipboard, credentials, hotkeys, preset, text, ui
 from logger import Timer, error, info, report, set_context, shorten, warn
 from config import (
+    BASE_DIR,
     CONFIG_EXAMPLE_PATH,
     CONFIG_PATH_ENV_VAR,
     DEFAULT_CONFIG_PATH,
     DEFAULT_FONT_FAMILY,
     DEFAULT_FONT_SIZE,
     DEFAULT_HINT_ERROR_DURATION_MS,
+    DEFAULT_HOTKEY_OCR,
+    DEFAULT_OCR_IMAGE_QUALITY,
+    DEFAULT_OCR_MAX_IMAGE_SIDE,
+    DEFAULT_OCR_RECOGNITION_PROMPT,
+    DEFAULT_OCR_REQUEST_TIMEOUT_S,
+    DEFAULT_OCR_SELECTION_TIMEOUT_S,
+    DEFAULT_OCR_TEMPERATURE,
     GEN_PARAM_MAP,
     NON_EMPTY_KEYS,
     REQUIRED_KEYS,
@@ -36,6 +57,7 @@ from config import (
     load_config,
     resolve_active_model,
     resolve_config_path,
+    resolve_model,
 )
 from hotkeys import parse_hotkey
 
@@ -68,6 +90,43 @@ EXTRA_BODY = active_model.get("extra_body", {})
 HOTKEY_TRANSLATE = config_data["hotkey_translate"]
 HOTKEY_QUIT = config_data["hotkey_quit"]
 
+# OCR：以下字段全部可选，配置文件不写也能启动；留空 active_ocr_model 时复用翻译模型
+HOTKEY_OCR = config_data.get("hotkey_ocr", DEFAULT_HOTKEY_OCR)
+OCR_RECOGNITION_PROMPT = config_data.get(
+    "ocr_recognition_prompt", DEFAULT_OCR_RECOGNITION_PROMPT
+)
+OCR_MAX_IMAGE_SIDE = config_data.get("ocr_max_image_side", DEFAULT_OCR_MAX_IMAGE_SIDE)
+OCR_IMAGE_QUALITY = config_data.get("ocr_image_quality", DEFAULT_OCR_IMAGE_QUALITY)
+OCR_SHOW_RECOGNIZED_TEXT = config_data.get("ocr_show_recognized_text", False)
+OCR_REQUEST_TIMEOUT = config_data.get("ocr_request_timeout_s", DEFAULT_OCR_REQUEST_TIMEOUT_S)
+OCR_SELECTION_TIMEOUT = config_data.get(
+    "ocr_selection_timeout_s", DEFAULT_OCR_SELECTION_TIMEOUT_S
+)
+_OCR_TEMPERATURE = config_data.get("ocr_temperature", DEFAULT_OCR_TEMPERATURE)
+# -1 表示不发送该字段（有些推理模型不接受 temperature）
+OCR_TEMPERATURE = None if _OCR_TEMPERATURE < 0 else _OCR_TEMPERATURE
+
+active_ocr_model_config = resolve_model(config_data, config_data.get("active_ocr_model", ""))
+OCR_MODEL_NAME = active_ocr_model_config["name"]
+OCR_BASE_URL = active_ocr_model_config["base_url"]
+OCR_API_KEY = credentials.resolve_api_key(
+    active_ocr_model_config["platform"], active_ocr_model_config.get("api_key", "")
+)
+OCR_MODEL_ID = active_ocr_model_config["model_name"]
+OCR_EXTRA_BODY = active_ocr_model_config.get("extra_body", {})
+
+# 模型条目写了 preset 时，由 presets/<preset>.py 接管「图片 → 文本」这一步；
+# 读配置时动态加载，主流程与翻译链路不受影响
+OCR_PRESET_NAME = active_ocr_model_config.get("preset", "")
+OCR_PRESET_OPTIONS = active_ocr_model_config.get("preset_options", {})
+OCR_PRESET = None
+if OCR_PRESET_NAME:
+    try:
+        OCR_PRESET = preset.load_preset(OCR_PRESET_NAME, BASE_DIR)
+    except preset.PresetError as exc:
+        error(str(exc))
+        sys.exit(1)
+
 TOOLTIP_DURATION = config_data["tooltip_duration_ms"]
 BACKGROUND_COLOR = config_data["tooltip_background_color"]
 TEXT_COLOR = config_data["tooltip_text_color"]
@@ -95,6 +154,10 @@ HINT_BUSY = ui.HINT_BUSY_TEXT
 HINT_NO_SELECTION = ui.HINT_NO_SELECTION_TEXT
 HINT_FAILURE = ui.HINT_FAILURE_TEXT
 HINT_INTERRUPTED = ui.HINT_INTERRUPTED_TEXT
+HINT_OCR_SELECTING = ui.HINT_OCR_SELECTING_TEXT
+HINT_OCR_BUSY = ui.HINT_OCR_BUSY_TEXT
+HINT_OCR_CANCELLED = ui.HINT_OCR_CANCELLED_TEXT
+HINT_OCR_FAILURE = ui.HINT_OCR_FAILURE_TEXT
 HINT_ERROR_DURATION = config_data.get("hint_error_duration_ms", DEFAULT_HINT_ERROR_DURATION_MS)
 
 # 开：边翻译边显示；关：等整段翻完再一次性显示
@@ -127,6 +190,7 @@ _is_same_key = hotkeys.is_same_key
 
 HOTKEY_TRANSLATE_MODS, HOTKEY_TRANSLATE_KEY = parse_hotkey(HOTKEY_TRANSLATE)
 HOTKEY_QUIT_MODS, HOTKEY_QUIT_KEY = parse_hotkey(HOTKEY_QUIT)
+HOTKEY_OCR_MODS, HOTKEY_OCR_KEY = parse_hotkey(HOTKEY_OCR)
 
 # 同一个热键按住时 pynput 会持续发 keydown，按住期间只放行第一次
 HOTKEY_DEBOUNCE_S = 0.25
@@ -151,6 +215,11 @@ def _fire_once(slot: str, key, action) -> None:
 def on_activate() -> None:
     """翻译热键触发时的回调函数"""
     main()
+
+
+def on_activate_ocr() -> None:
+    """OCR 热键触发时的回调函数"""
+    main_ocr()
 
 
 def on_quit() -> None:
@@ -183,6 +252,11 @@ def on_press(key: keyboard.Key | keyboard.KeyCode | None) -> None:
         # 检查翻译热键
         if _matches_key(key, HOTKEY_TRANSLATE_KEY) and _pressed_mods == HOTKEY_TRANSLATE_MODS:
             _fire_once("translate", key, on_activate)
+            return
+
+        # 检查 OCR 热键
+        if _matches_key(key, HOTKEY_OCR_KEY) and _pressed_mods == HOTKEY_OCR_MODS:
+            _fire_once("ocr", key, on_activate_ocr)
             return
 
         # 检查退出热键
@@ -307,6 +381,20 @@ def _api_settings() -> api.ApiSettings:
     )
 
 
+def _ocr_api_settings() -> api.ApiSettings:
+    """OCR 阶段单独用配置里的视觉模型构造请求快照"""
+    return api.ApiSettings(
+        base_url=OCR_BASE_URL,
+        api_key=OCR_API_KEY,
+        model_name=OCR_MODEL_ID,
+        prompt_template=OCR_RECOGNITION_PROMPT,
+        target_lang=TARGET_LANG,
+        generation_params={},
+        extra_params=OCR_EXTRA_BODY,
+        include_stream_usage=False,
+    )
+
+
 def build_request(text_value: str, stream: bool) -> tuple[str, dict, dict]:
     return api.build_request(text_value, stream, _api_settings())
 
@@ -321,6 +409,50 @@ def translate_with_llm(text_value: str, cancel: CancelHandle | None = None) -> s
 
 def translate_stream(text_value: str, cancel: CancelHandle | None = None):
     return api.translate_stream(text_value, _api_settings(), post=requests.post, cancel=cancel)
+
+
+def grab_screen():
+    """抓取虚拟桌面快照（worker 线程调用）"""
+    return capture.grab_virtual_screen()
+
+
+def encode_png(image) -> str:
+    return capture.encode_png_base64(image)
+
+
+def select_ocr_region(background_png_b64: str, cancel: CancelHandle | None = None):
+    return ui.select_region(background_png_b64, cancel=cancel, timeout_s=OCR_SELECTION_TIMEOUT)
+
+
+def crop_screen_region(image, bbox, bounds):
+    return capture.crop_screen_region(image, bbox, bounds)
+
+
+def encode_image_for_ocr(image) -> str:
+    return capture.encode_image(image, OCR_MAX_IMAGE_SIDE, OCR_IMAGE_QUALITY)
+
+
+def recognize_image(image_b64: str, cancel: CancelHandle | None = None) -> str:
+    """识别图片文字：配置了 preset 就交给 preset，否则走通用视觉模型。"""
+    if OCR_PRESET is not None:
+        return OCR_PRESET.recognize(
+            image_b64,
+            settings=_ocr_api_settings(),
+            prompt=OCR_RECOGNITION_PROMPT,
+            cancel=cancel,
+            timeout=OCR_REQUEST_TIMEOUT,
+            post=requests.post,
+            options=OCR_PRESET_OPTIONS,
+        )
+    return api.ocr_image(
+        image_b64,
+        OCR_RECOGNITION_PROMPT,
+        _ocr_api_settings(),
+        post=requests.post,
+        cancel=cancel,
+        timeout=OCR_REQUEST_TIMEOUT,
+        temperature=OCR_TEMPERATURE,
+    )
 
 
 # --------------------------------------------------------------------------
@@ -373,6 +505,13 @@ def _show_interrupt_hint() -> None:
     set_hint_message(HINT_INTERRUPTED, hold_ms=HINT_ERROR_DURATION, reset_to=HINT_WAITING)
 
 
+def _show_ocr_error_hint() -> None:
+    """OCR 阶段失败时状态栏显示「OCR 失败：原因」，与翻译失败区分"""
+    set_hint_message(
+        api.brief_error(HINT_OCR_FAILURE), hold_ms=HINT_ERROR_DURATION, reset_to=HINT_WAITING
+    )
+
+
 def _create_tooltip_window(x: int, y: int, w: int, h: int) -> tuple:
     return ui.create_tooltip_window(x, y, w, h, _ui_settings(), tk=tkinter)
 
@@ -398,6 +537,49 @@ def show_startup_hint() -> None:
 # --------------------------------------------------------------------------
 
 
+def _translate_and_show(source: str, run: _Run) -> None:
+    """把一段文本交给现有翻译链路并显示结果；翻译热键与 OCR 热键共用。"""
+    timer = Timer()
+    if STREAM:
+        # 流式：内容边到边显示；返回 None 表示用户关窗或被新热键取代
+        translation = show_streaming_tooltip(
+            translate_stream(source, cancel=run.cancel),
+            RESULT_MAX_WIDTH,
+            RESULT_MAX_HEIGHT,
+            cancel=run.cancel,
+        )
+        if not _is_current(run):
+            info("已被新一轮取代，丢弃结果")
+            return
+        if translation is None:
+            info("翻译已中断")
+            _show_interrupt_hint()
+            return
+        # 只要接收过程出错，即使已经收到部分内容也按失败处理，不把半截译文当结果
+        if translation == "" or api.last_error() is not None:
+            warn("翻译失败")
+            show_tooltip(HINT_FAILURE, 15, 1, "timed", preserve_size=True)
+            _show_error_hint()
+            return
+        report(timer, last_usage())
+        set_hint_message(HINT_WAITING)
+        return
+
+    translation = translate_with_llm(source, cancel=run.cancel)
+    if not _is_current(run):
+        info(f"#{run.token} 已被新一轮取代，丢弃结果")
+        return
+    if translation == "":
+        warn("翻译失败")
+        show_tooltip(HINT_FAILURE, 15, 1, "timed", preserve_size=True)
+        _show_error_hint()
+        return
+    report(timer, last_usage())
+    show_tooltip(translation, RESULT_MAX_WIDTH, RESULT_MAX_HEIGHT, "persistent")
+    info("结果已显示")
+    set_hint_message(HINT_WAITING)
+
+
 def main() -> None:
     run = _begin_run()
     set_context(f"#{run.token}")
@@ -417,45 +599,63 @@ def main() -> None:
             return
 
         info(f"选中文本：{shorten(selected)}")
-        timer = Timer()
-        if STREAM:
-            # 流式：内容边到边显示；返回 None 表示用户关窗或被新热键取代
-            translation = show_streaming_tooltip(
-                translate_stream(selected, cancel=run.cancel),
-                RESULT_MAX_WIDTH,
-                RESULT_MAX_HEIGHT,
-                cancel=run.cancel,
-            )
-            if not _is_current(run):
-                info("已被新一轮取代，丢弃结果")
-                return
-            if translation is None:
-                info("翻译已中断")
-                _show_interrupt_hint()
-                return
-            # 只要接收过程出错，即使已经收到部分内容也按失败处理，不把半截译文当结果
-            if translation == "" or api.last_error() is not None:
-                warn("翻译失败")
-                show_tooltip(HINT_FAILURE, 15, 1, "timed", preserve_size=True)
-                _show_error_hint()
-                return
-            report(timer, last_usage())
-            set_hint_message(HINT_WAITING)
+        _translate_and_show(selected, run)
+    finally:
+        set_context(None)
+        _end_run(run)
+
+
+def main_ocr() -> None:
+    """OCR 热键流程：框选 → 视觉模型识别 → 复用现有翻译链路 → 弹窗显示。"""
+    run = _begin_run()
+    set_context(f"#{run.token}")
+    info("OCR 热键触发")
+    api.clear_error()
+    set_hint_message(HINT_OCR_SELECTING)
+
+    try:
+        if run.cancel.cancelled:
+            return
+        snapshot = grab_screen()
+        if not _is_current(run) or snapshot is None:
             return
 
-        translation = translate_with_llm(selected, cancel=run.cancel)
+        # 遮罩里显示快照本身：用户框到的内容就是即将识别的内容
+        background = encode_png(snapshot)
+        bbox = select_ocr_region(background, cancel=run.cancel)
         if not _is_current(run):
-            info(f"#{run.token} 已被新一轮取代，丢弃结果")
             return
-        if translation == "":
-            warn("翻译失败")
-            show_tooltip(HINT_FAILURE, 15, 1, "timed", preserve_size=True)
-            _show_error_hint()
+        if bbox is None:
+            info("框选已取消")
+            set_hint_message(
+                HINT_OCR_CANCELLED, hold_ms=HINT_ERROR_DURATION, reset_to=HINT_WAITING
+            )
             return
-        report(timer, last_usage())
-        show_tooltip(translation, RESULT_MAX_WIDTH, RESULT_MAX_HEIGHT, "persistent")
-        info("结果已显示")
-        set_hint_message(HINT_WAITING)
+
+        cropped = crop_screen_region(snapshot, bbox, ui.virtual_screen_bounds())
+        if cropped is None:
+            warn("框选区域无效")
+            set_hint_message(
+                HINT_OCR_CANCELLED, hold_ms=HINT_ERROR_DURATION, reset_to=HINT_WAITING
+            )
+            return
+
+        set_hint_message(HINT_OCR_BUSY)
+        image_b64 = encode_image_for_ocr(cropped)
+        source = recognize_image(image_b64, cancel=run.cancel)
+        if not _is_current(run):
+            info("已被新一轮取代，丢弃识别结果")
+            return
+        if source == "":
+            warn("图片识别失败")
+            show_tooltip(HINT_OCR_FAILURE, 15, 1, "timed", preserve_size=True)
+            _show_ocr_error_hint()
+            return
+
+        info(f"识别原文：{shorten(source)}")
+        if OCR_SHOW_RECOGNIZED_TEXT:
+            show_tooltip(source, RESULT_MAX_WIDTH, RESULT_MAX_HEIGHT, "timed")
+        _translate_and_show(source, run)
     finally:
         set_context(None)
         _end_run(run)
@@ -467,6 +667,9 @@ if __name__ == "__main__":
 
     # 启动时告知当前生效的模型：控制台留完整信息，状态栏只放得下简称
     info(f"当前模型：{ACTIVE_MODEL_NAME}（{ACTIVE_PLATFORM_NAME} / {MODEL_NAME}）")
+    info(f"OCR 模型：{OCR_MODEL_NAME}（{OCR_MODEL_ID}，热键 {HOTKEY_OCR}）")
+    if OCR_PRESET_NAME:
+        info(f"OCR preset：{OCR_PRESET_NAME}")
     set_hint_message(
         f"模型 {shorten(ACTIVE_MODEL_NAME, limit=12)}",
         hold_ms=HINT_ERROR_DURATION,

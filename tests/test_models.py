@@ -30,9 +30,9 @@ prompt_template = "本地专用：{input_text}"
 '''
 
 
-def test_active_model_gets_api_fields_from_its_platform(make_app, build_config):
+def test_active_translate_model_gets_api_fields_from_its_platform(make_app, build_config):
     """当前模型从其引用的平台取得 API 地址与密钥"""
-    app = make_app(build_config() + '\nactive_model = "cloud"\n' + PLATFORMS + MODELS)
+    app = make_app(build_config() + '\nactive_translate_model = "cloud"\n' + PLATFORMS + MODELS)
 
     assert app.ACTIVE_MODEL_NAME == "cloud"
     assert app.ACTIVE_PLATFORM_NAME == "paratera"
@@ -43,7 +43,7 @@ def test_active_model_gets_api_fields_from_its_platform(make_app, build_config):
 
 def test_default_prompt_used_when_model_omits_it(make_app, build_config):
     """模型未写提示词时，用顶层默认提示词兜底"""
-    app = make_app(build_config() + '\nactive_model = "cloud"\n' + PLATFORMS + MODELS)
+    app = make_app(build_config() + '\nactive_translate_model = "cloud"\n' + PLATFORMS + MODELS)
 
     assert app.PROMPT_TEMPLATE == "把 {input_text} 翻译成 {target_lang}"
 
@@ -75,16 +75,16 @@ prompt_template = "本地专用：{input_text}"
 
 
 def test_first_model_used_when_active_not_set(make_app, build_config):
-    """未指定 active_model 时用第一个模型"""
+    """未指定 active_translate_model 时用第一个模型"""
     app = make_app(build_config() + PLATFORMS + MODELS)
 
     assert app.ACTIVE_MODEL_NAME == "cloud"
     assert app.MODEL_NAME == "cloud-model"
 
 
-def test_active_model_selects_second_model(make_app, build_config):
-    """active_model 指向第二个模型时应选中它，并使用它依赖的平台"""
-    app = make_app(build_config() + '\nactive_model = "local"\n' + PLATFORMS + MODELS)
+def test_active_translate_model_selects_second_model(make_app, build_config):
+    """active_translate_model 指向第二个模型时应选中它，并使用它依赖的平台"""
+    app = make_app(build_config() + '\nactive_translate_model = "local"\n' + PLATFORMS + MODELS)
 
     assert app.ACTIVE_MODEL_NAME == "local"
     assert app.ACTIVE_PLATFORM_NAME == "ollama"
@@ -96,7 +96,7 @@ def test_active_model_selects_second_model(make_app, build_config):
 @pytest.mark.parametrize(
     ("extra", "message"),
     [
-        ('active_model = "nope"\n' + PLATFORMS + MODELS, "不存在的模型"),
+        ('active_translate_model = "nope"\n' + PLATFORMS + MODELS, "不存在的模型"),
         ("platforms = []\n" + MODELS, "platforms 至少要包含一项"),
         (PLATFORMS + "\nmodels = []\n", "models 至少要包含一项"),
         ('[[platforms]]\nname = "p"\n' + MODELS, "缺少必要项"),

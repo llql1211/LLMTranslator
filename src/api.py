@@ -97,11 +97,11 @@ def record_error_message(kind: str, detail: str) -> TranslationError:
     return _last_error
 
 
-def brief_error() -> str:
+def brief_error(prefix: str = "翻译失败") -> str:
     """状态栏用的短文案，前缀保证命中错误配色（含「失败」关键词）"""
     if _last_error is None:
-        return "翻译失败"
-    return f"翻译失败：{_last_error.kind}"
+        return prefix
+    return f"{prefix}：{_last_error.kind}"
 
 
 class CancelHandle:
@@ -224,6 +224,95 @@ def build_request(text: str, stream: bool, settings: ApiSettings) -> tuple[str, 
             }
 
     return url, payload, headers
+
+
+def build_vision_request(
+    image_b64: str,
+    prompt: str,
+    settings: ApiSettings,
+    temperature: float | None = None,
+) -> tuple[str, dict, dict]:
+    """
+    构造「图片 → 原文」请求，返回 (url, payload, headers)
+
+    - OpenAI 兼容格式：content 数组里放 image_url（data URL，带 data: 前缀）
+    - Ollama 原生格式：images 数组放纯 base64（不能带 data: 前缀）
+    OCR 阶段统一非流式，避免半截原文被当成识别结果。
+    """
+    if settings.api_key:
+        url = chat_completions_url(settings.base_url)
+        headers = {
+            "Authorization": f"Bearer {settings.api_key}",
+            "Content-Type": "application/json",
+        }
+        content = [
+            {"type": "text", "text": prompt},
+            {
+                "type": "image_url",
+                "image_url": {
+                    "url": f"data:image/jpeg;base64,{image_b64}",
+                    "detail": "high",
+                },
+            },
+        ]
+        payload = {
+            **settings.extra_params,
+            "model": settings.model_name,
+            "messages": [{"role": "user", "content": content}],
+            "stream": False,
+        }
+        if temperature is not None:
+            payload["temperature"] = temperature
+    else:
+        url = settings.base_url
+        headers = {}
+        payload = {
+            "model": settings.model_name,
+            "prompt": prompt,
+            "images": [image_b64],
+            "stream": False,
+        }
+        if temperature is not None:
+            payload["options"] = {"temperature": temperature}
+    return url, payload, headers
+
+
+def ocr_image(
+    image_b64: str,
+    prompt: str,
+    settings: ApiSettings,
+    *,
+    post: PostFunc = requests.post,
+    cancel: CancelHandle | None = None,
+    timeout: float = 120,
+    temperature: float | None = None,
+) -> str:
+    """调用视觉模型识别图片文字，返回原文；失败或已取消返回空串。"""
+    clear_error()
+    if cancel is not None and cancel.cancelled:
+        return ""
+    url, payload, headers = build_vision_request(image_b64, prompt, settings, temperature)
+    try:
+        response = http_post(url, post=post, json=payload, headers=headers, timeout=timeout)
+        if cancel is not None:
+            cancel.attach(response)
+            if cancel.cancelled:
+                return ""
+        response.raise_for_status()
+        result = response.json()
+        if settings.api_key:
+            text = result["choices"][0]["message"]["content"].strip()
+        else:
+            text = result.get("response", "").strip()
+    except Exception as e:
+        if cancel is None or not cancel.cancelled:
+            record_error(e, "图片识别请求失败")
+        return ""
+
+    if text == "" and (cancel is None or not cancel.cancelled):
+        record_error_message("空响应", "视觉模型未返回识别结果")
+    debug(f"图片识别完成，返回 {len(text)} 个字符")
+    return text
 
 
 def http_post(url: str, post: PostFunc = requests.post, **kwargs) -> requests.Response:

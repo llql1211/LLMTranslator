@@ -41,13 +41,22 @@ pixi run config set-key paratera          # 省略值时从标准输入读取，
 | :--- | :--- | :--- |
 | `platforms` | **必填**。平台列表，每项含 `name`、`base_url`；密钥另存密钥文件 | 见模板 |
 | `models` | **必填**。模型列表，每项含 `name`、`platform`、`model_name`，可选 `prompt_template`、`extra_body` | 见模板 |
-| `active_model` | 当前模型名，留空则用第一个模型 | `example-cloud` |
+| `active_translate_model` | 用于「选中文本翻译」的模型名，留空则用第一个模型 | `example-cloud` |
 | `target_lang` | 目标语言 | `Chinese` |
 | `prompt_template` | 默认提示词，模型未单独写时用它兜底 | 见模板 |
 | `theme` | `light` / `dark` | `light` |
 | `stream` | 是否边翻译边显示 | `true` |
 | `stream_include_usage` | OpenAI 流式请求是否请求末帧返回 token 统计；服务端不支持 `stream_options` 时设为 `false` | `true` |
 | `hotkey_translate` | 翻译热键 | `<ctrl>+<shift>+e` |
+| `hotkey_ocr` | OCR 热键，不能与翻译/退出热键相同 | `<ctrl>+<shift>+r` |
+| `active_ocr_model` | 用于图片识别的模型名，留空表示复用 `active_translate_model`（该模型必须支持看图） | 空 |
+| `ocr_recognition_prompt` | 识别提示词，要求模型只输出图中文字、不做翻译 | 见模板 |
+| `ocr_show_recognized_text` | 翻译前是否用定时弹窗先显示识别出的原文 | `false` |
+| `ocr_max_image_side` | 送入模型前图片最长边缩放上限（像素） | `2048` |
+| `ocr_image_quality` | JPEG 编码质量 1~100 | `85` |
+| `ocr_request_timeout_s` | 图片识别请求超时（秒） | `120` |
+| `ocr_selection_timeout_s` | 框选等待超时（秒），超时按取消处理 | `30` |
+| `ocr_temperature` | OCR 请求温度；`-1` 表示不发送该字段 | `0.0` |
 | `hotkey_quit` | 退出热键 | `<ctrl>+<shift>+q` |
 | `tooltip_background_color` | 旧字段：仅未设置 `theme` 时生效 | `#FFFFE0` |
 | `tooltip_text_color` | 旧字段：仅未设置 `theme` 时生效 | `#000000` |
@@ -89,14 +98,14 @@ pixi run config set-key paratera          # 省略值时从标准输入读取，
 
 模型字段（`[[models]]`）：
 
-- `name`：模型配置名，供 `active_model` 引用，不可重复
+- `name`：模型配置名，供 `active_translate_model` / `active_ocr_model` 引用，不可重复
 - `platform`：依赖的平台名，必须是上面已有的平台
 - `model_name`：实际传给 API 的模型名称
 - `prompt_template`（可选）：该模型专用提示词，不写则用顶层默认提示词
 - `extra_body`（可选）：原样合并进 OpenAI 兼容请求体，例如 `extra_body = { thinking = { type = "disabled" } }` 可关闭思考；Ollama 原生格式忽略此项，且核心字段不会被覆盖
 
 ```toml
-active_model = "cloud"
+active_translate_model = "cloud"
 
 [[platforms]]
 name = "paratera"
@@ -121,7 +130,7 @@ prompt_template = "专用提示词：{input_text}"
 
 上例还要执行 `pixi run config set-key paratera sk-xxx` 保存密钥，该平台才会走 OpenAI 兼容格式。
 
-> `[[platforms]]` 与 `[[models]]` 是 TOML 表格数组，必须放在文件末尾、先平台后模型且不能交叉，否则其后的配置项会被归入最后一个表格。
+> `[[platforms]]` 与 `[[models]]` 是 TOML 表格数组，必须写在所有顶层配置项之后。**两者可以交织**：例如在一个平台后面紧跟属于它的若干模型，再写下一个平台；程序按 `name` 查找，不受书写顺序影响。注意「放在某个平台下面」只是视觉分组，每个模型仍须显式写 `platform = "..."`。若把顶层键写到表格数组之后，它会被归入最后一个表格，导致校验失败。
 
 ## 生成参数
 
@@ -138,8 +147,47 @@ prompt_template = "专用提示词：{input_text}"
 - `top_k`、`repetition_penalty` 属于 Ollama 扩展参数，改用严格校验的云端 API 时建议注释掉，以免返回 400。
 - 字段名由程序自动转换：Ollama 原生格式下 `max_tokens` → `num_predict`、`repetition_penalty` → `repeat_penalty`，统一放入 `options`；OpenAI 兼容格式下平铺在请求体顶层。
 
+## OCR 截图翻译
+
+按 `hotkey_ocr` 后屏幕会显示一张快照，拖拽框选要识别的区域，松开即识别并翻译；`Esc` 取消。识别出的原文交给现有翻译流程，流式输出、token 统计、取消与重入逻辑都和翻译热键一致。两条热键共用同一个「后来者覆盖」状态机：在翻译过程中按 OCR 热键会取消当前翻译，反之亦然。
+
+- **模型要求**：`active_ocr_model` 必须指向支持图像输入的多模态模型。留空时复用 `active_translate_model`，如果当前模型不支持看图，识别会失败——建议单独配置一个视觉模型，例如云端视觉模型或本地 Ollama 的 `qwen3-vl` / `qwen2.5vl`。
+- **两种请求格式**：平台有密钥（或密钥文件里有登记）时走 OpenAI 兼容格式，图片以 `data:image/jpeg;base64,...` 放在 `image_url`；没有密钥时走 Ollama `/api/generate`，图片以纯 base64 放在 `images` 字段。**不要把 `data:` 前缀写进 Ollama 请求。**
+- **成本与隐私**：图片会发送给云端 API，截图可能含敏感信息；框选时尽量只圈目标区域。本地 Ollama 视觉模型不联网，但 CPU 推理可能几十秒，需要相应调大 `ocr_request_timeout_s`。
+- **图片处理**：最长边缩放到 `ocr_max_image_side` 后以 JPEG 编码，全程在内存中完成，不写临时文件。小字场景「框得紧」比放大更有效。
+- **温度**：OCR 默认 `temperature = 0.0` 以尽量忠实转录；部分推理模型不接受该字段，设为 `-1` 即不发送。
+
+### DeepSeek OCR preset（不改主流程）
+
+DeepSeek 的 OCR 是独立接口 `/v1/tools/ocr`，用 multipart 上传、按页返回结果，现有的「OpenAI 兼容 / Ollama」两种请求格式都表达不了它。`presets/` 下提供了 preset 机制：只要在模型条目里写 `preset = "deepseek_ocr"`，程序读取配置时会自动加载 `presets/deepseek_ocr.py`，由它接管「图片 → 文本」这一步；翻译流程、弹窗、取消逻辑都不变。
+
+配置片段可以用 `pixi run python presets/_template.py deepseek_ocr` 打印，形如：
+
+```toml
+active_ocr_model = "deepseek-ocr"
+
+[[platforms]]
+name = "deepseek"
+base_url = "https://api.deepseek.com"
+
+[[models]]
+name = "deepseek-ocr"
+platform = "deepseek"
+model_name = "deepseek-ocr"      # preset 会忽略它，填上只为配置完整
+preset = "deepseek_ocr"
+purpose = "text_recognition"     # 可选：text_recognition | rich_layout_recognition
+```
+
+密钥仍用 `pixi run config set-key deepseek sk-xxx` 保存，不写进配置文件。preset 会把平台地址补全成 `https://api.deepseek.com/v1/tools/ocr`，把 `pages[].text` 清洗掉 `<｜ref｜>` / `<｜box｜>` 标记后交给翻译流程。
+
+- **超时**：官方识别总时长上限 180 秒，建议把 `ocr_request_timeout_s` 调到 `200`。
+- **截断**：某页 `finish_reason` 为 `length` 时会在日志中警告，但不阻断翻译。
+- **计费**：按成功识别的页数计费（1.5 元 / 1000 页）；客户端断开不会取消服务端已开始的识别。
+- **模型名字段**：`preset` 非空时允许 `model_name` 留空，因为这类接口没有模型名概念。
+
 ## 其他注意事项
 
+- 本次配置键做过一次重命名且**不再兼容旧键**：`active_model` → `active_translate_model`、`ocr_model` → `active_ocr_model`、`ocr_prompt` → `ocr_recognition_prompt`、`ocr_show_source` → `ocr_show_recognized_text`、`ocr_timeout_s` → `ocr_request_timeout_s`、`ocr_region_timeout_s` → `ocr_selection_timeout_s`。启动或命令行操作时会列出需要改动的键，按提示修改即可。
 - 热键解析只支持**标准修饰键（`ctrl`、`shift`、`alt`、`cmd`）+ 单个可打印字符**，不支持功能键、方向键或多键组合；详见 `parse_hotkey()` 与 `_matches_key()`。
 - 热键请勿与其他软件冲突，例如 VSCode 默认用 `Ctrl+Shift+C` 打开终端。
 - 若当前模型引用的平台在密钥文件里有非空密钥（或旧配置里仍写着非空 `api_key`），请求会自动切换为 OpenAI 兼容格式。

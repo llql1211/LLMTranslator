@@ -242,6 +242,19 @@ def test_example_config_declares_theme_and_dark_colors():
         assert key in example
 
 
+def test_example_config_declares_ocr_fields():
+    """模板里的 OCR 默认值要和代码一致，方便用户直接改"""
+    with open(EXAMPLE_CONFIG_PATH, "rb") as f:
+        example = tomllib.load(f)
+
+    assert example["hotkey_ocr"] == main.DEFAULT_HOTKEY_OCR
+    assert example["ocr_max_image_side"] == main.DEFAULT_OCR_MAX_IMAGE_SIDE
+    assert example["ocr_image_quality"] == main.DEFAULT_OCR_IMAGE_QUALITY
+    assert example["ocr_request_timeout_s"] == main.DEFAULT_OCR_REQUEST_TIMEOUT_S
+    assert example["ocr_selection_timeout_s"] == main.DEFAULT_OCR_SELECTION_TIMEOUT_S
+    assert example["ocr_temperature"] == main.DEFAULT_OCR_TEMPERATURE
+
+
 def test_example_config_declares_font_settings():
     """模板给出字体与字号，方便用户直接改"""
     with open(EXAMPLE_CONFIG_PATH, "rb") as f:
@@ -264,7 +277,7 @@ def test_example_config_keeps_required_fields_blank():
 def test_example_config_is_loadable_once_filled(tmp_path, build_config):
     """模板填上必填项后应能正常加载"""
     text = build_config() + '''
-active_model = "demo"
+active_translate_model = "demo"
 
 [[platforms]]
 name = "cloud"
@@ -280,3 +293,173 @@ model_name = "demo-model"
 
     config = main.load_config(path)
     assert main.resolve_active_model(config)["model_name"] == "demo-model"
+
+
+# ===== OCR 可选配置 =====
+
+
+def test_ocr_defaults_apply_when_fields_absent(tmp_path, build_config):
+    """老配置不写 OCR 字段时仍能加载，并拿到内置默认值"""
+    path = write(tmp_path / "config.toml", build_config())
+    config = main.load_config(path)
+
+    assert config.get("hotkey_ocr", main.DEFAULT_HOTKEY_OCR) == "<ctrl>+<shift>+r"
+    assert config.get("ocr_max_image_side", main.DEFAULT_OCR_MAX_IMAGE_SIDE) == 2048
+    assert config.get("ocr_temperature", main.DEFAULT_OCR_TEMPERATURE) == 0.0
+    assert config.get("active_ocr_model", "") == ""
+
+
+def test_obsolete_config_keys_are_rejected(tmp_path, build_config):
+    """旧键不再兼容：启动时明确报出需要改名的键"""
+    path = write(tmp_path / "config.toml", build_config(active_model="m1", ocr_model="vision"))
+
+    with pytest.raises(main.ConfigError, match="配置项已改名") as exc:
+        main.load_config(path)
+
+    assert "active_model → active_translate_model" in str(exc.value)
+    assert "ocr_model → active_ocr_model" in str(exc.value)
+
+
+def test_ocr_hotkey_must_not_conflict(tmp_path, build_config):
+    path = write(tmp_path / "config.toml", build_config(hotkey_ocr="<ctrl>+<shift>+e"))
+
+    with pytest.raises(main.ConfigError, match="hotkey_ocr"):
+        main.load_config(path)
+
+
+def test_active_ocr_model_must_exist(tmp_path, build_config):
+    text = build_config(hotkey_ocr="<ctrl>+<shift>+r", active_ocr_model="missing") + '''
+active_translate_model = "demo"
+
+[[platforms]]
+name = "cloud"
+base_url = "https://example.com"
+api_key = "sk-test"
+
+[[models]]
+name = "demo"
+platform = "cloud"
+model_name = "demo-model"
+'''
+    path = write(tmp_path / "config.toml", text)
+
+    with pytest.raises(main.ConfigError, match="模型不存在"):
+        main.load_config(path)
+
+
+def test_resolve_model_by_name(tmp_path, build_config):
+    text = build_config() + '''
+active_translate_model = "text-model"
+
+[[platforms]]
+name = "cloud"
+base_url = "https://example.com"
+
+[[platforms]]
+name = "ollama"
+base_url = "http://localhost:11434/api/generate"
+
+[[models]]
+name = "text-model"
+platform = "cloud"
+model_name = "gpt-test"
+
+[[models]]
+name = "vision-model"
+platform = "ollama"
+model_name = "qwen3-vl"
+'''
+    config = main.load_config(write(tmp_path / "config.toml", text))
+
+    assert main.resolve_model(config, "vision-model")["model_name"] == "qwen3-vl"
+    assert main.resolve_active_model(config)["model_name"] == "gpt-test"
+
+
+# ===== 模型 preset =====
+
+
+PRESET_CONFIG = '''
+active_ocr_model = "ds-ocr"
+
+[[platforms]]
+name = "deepseek"
+base_url = "https://api.deepseek.com"
+
+[[models]]
+name = "ds-ocr"
+platform = "deepseek"
+preset = "{preset}"
+purpose = "rich_layout_recognition"
+'''
+
+
+def test_model_preset_allows_missing_model_name(tmp_path, build_config):
+    """指定 preset 时 model_name 可以整行不写"""
+    text = build_config() + PRESET_CONFIG.format(preset="deepseek_ocr")
+
+    config = main.load_config(write(tmp_path / "config.toml", text))
+    resolved = main.resolve_model(config, "ds-ocr")
+
+    assert resolved["model_name"] == ""
+    assert resolved["preset"] == "deepseek_ocr"
+    assert resolved["preset_options"] == {"purpose": "rich_layout_recognition"}
+
+
+def test_model_preset_allows_empty_model_name(tmp_path, build_config):
+    """写成空串同样允许，额外键作为 preset 选项透传"""
+    text = build_config() + PRESET_CONFIG.format(preset="deepseek_ocr").replace(
+        'preset = "deepseek_ocr"', 'model_name = ""\npreset = "deepseek_ocr"'
+    )
+
+    config = main.load_config(write(tmp_path / "config.toml", text))
+    resolved = main.resolve_model(config, "ds-ocr")
+
+    assert resolved["model_name"] == ""
+    assert resolved["preset"] == "deepseek_ocr"
+
+
+def test_missing_model_name_still_required_without_preset(tmp_path, build_config):
+    """没有 preset 时 model_name 仍必须写，保持原有校验"""
+    text = build_config() + '''
+active_translate_model = "plain"
+
+[[platforms]]
+name = "cloud"
+base_url = "https://example.com"
+
+[[models]]
+name = "plain"
+platform = "cloud"
+'''
+    with pytest.raises(main.ConfigError, match="model_name"):
+        main.load_config(write(tmp_path / "config.toml", text))
+
+
+def test_unknown_preset_is_rejected(tmp_path, build_config):
+    """引用不存在的 preset 时给出可用列表"""
+    text = build_config() + PRESET_CONFIG.format(preset="nope")
+
+    with pytest.raises(main.ConfigError, match="不存在的 preset") as exc:
+        main.load_config(write(tmp_path / "config.toml", text))
+
+    assert "deepseek_ocr" in str(exc.value)
+
+
+def test_model_without_preset_has_no_preset_key(tmp_path, build_config):
+    """普通模型不会带上 preset 字段，保持原有行为"""
+    text = build_config() + '''
+active_translate_model = "plain"
+
+[[platforms]]
+name = "cloud"
+base_url = "https://example.com"
+
+[[models]]
+name = "plain"
+platform = "cloud"
+model_name = "gpt-test"
+'''
+    config = main.load_config(write(tmp_path / "config.toml", text))
+
+    assert "preset" not in main.resolve_model(config, "plain")
+

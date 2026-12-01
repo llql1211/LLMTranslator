@@ -99,6 +99,145 @@ def virtual_screen_bounds() -> tuple[int, int, int, int]:
         return 0, 0, 1920, 1080
 
 
+# 当前框选会话：新一轮开始前先关掉旧的遮罩，避免多个窗口叠在一起
+_REGION_SESSION: dict[str, object] = {}
+
+
+def select_region(
+    background_png_b64: str | None = None,
+    cancel=None,
+    timeout_s: float = 30.0,
+) -> tuple[int, int, int, int] | None:
+    """
+    显示覆盖虚拟桌面的快照遮罩，让用户拖拽框选 OCR 区域。
+
+    - background_png_b64：base64 PNG 快照；给出时遮罩显示它，做到所见即所得
+    - 返回屏幕绝对坐标的 (left, top, right, bottom)；Esc、超时、取消或框太小返回 None
+    - 所有 Tk 操作都投递到唯一的 UI 线程；调用方可以在任意 worker 线程等待
+    """
+    result: dict[str, object] = {}
+    done = threading.Event()
+    holder: dict[str, object] = {}
+    left, top, right, bottom = virtual_screen_bounds()
+    width, height = max(1, right - left), max(1, bottom - top)
+
+    previous = _REGION_SESSION.pop("close", None)
+    if callable(previous):
+        try:
+            run_in_tk(previous)
+        except Exception:
+            pass
+
+    def close(bbox: tuple[int, int, int, int] | None) -> None:
+        """只能在 Tk 线程里调用：销毁遮罩并唤醒等待中的调用方"""
+        if done.is_set():
+            return
+        window = holder.get("window")
+        if holder.get("after") and window is not None:
+            try:
+                window.after_cancel(holder["after"])  # type: ignore[arg-type]
+            except Exception:
+                pass
+            holder["after"] = None
+        if window is not None:
+            try:
+                if window.winfo_exists():
+                    window.destroy()
+            except tkinter.TclError:
+                pass
+            holder["window"] = None
+        if _REGION_SESSION.get("close") is close:
+            _REGION_SESSION.pop("close", None)
+        result["bbox"] = bbox
+        done.set()
+
+    def build() -> None:
+        nonlocal_close = close
+        _REGION_SESSION["close"] = nonlocal_close
+        try:
+            window = tkinter.Toplevel(_tk_root)
+            window.overrideredirect(True)
+            window.attributes("-topmost", True)
+            window.geometry(f"{width}x{height}+{left}+{top}")
+            window.configure(bg="#000000")
+
+            canvas = tkinter.Canvas(window, highlightthickness=0, bg="#000000")
+            canvas.pack(fill="both", expand=True)
+
+            if background_png_b64:
+                # PhotoImage(data=...) 接受 base64 字符串；引用挂在 canvas 上防止被回收
+                image = tkinter.PhotoImage(data=background_png_b64, format="png")
+                canvas.create_image(0, 0, anchor="nw", image=image)
+                canvas._region_image = image  # type: ignore[attr-defined]
+
+            holder["window"] = window
+            holder["canvas"] = canvas
+            holder["start"] = None
+            holder["rect"] = None
+
+            def on_press(event) -> None:
+                holder["start"] = (event.x_root, event.y_root)
+                x, y = event.x, event.y
+                holder["rect"] = canvas.create_rectangle(
+                    x, y, x + 1, y + 1,
+                    outline="#FFFFFF", fill="#FFFFFF", stipple="gray50", width=1,
+                )
+
+            def on_move(event) -> None:
+                start = holder.get("start")
+                rect = holder.get("rect")
+                if start is None or rect is None:
+                    return
+                x1 = min(start[0], event.x_root) - left
+                y1 = min(start[1], event.y_root) - top
+                x2 = max(start[0], event.x_root) - left
+                y2 = max(start[1], event.y_root) - top
+                canvas.coords(rect, x1, y1, x2, y2)
+
+            def on_release(event) -> None:
+                start = holder.get("start")
+                if start is None:
+                    return
+                x1, x2 = sorted((start[0], event.x_root))
+                y1, y2 = sorted((start[1], event.y_root))
+                holder["start"] = None
+                if x2 - x1 < 10 or y2 - y1 < 10:
+                    close(None)
+                    return
+                close((x1, y1, x2, y2))
+
+            def on_escape(_event=None) -> None:
+                close(None)
+
+            def poll() -> None:
+                if done.is_set():
+                    return
+                if cancel is not None and cancel.cancelled:
+                    close(None)
+                    return
+                holder["after"] = window.after(50, poll)
+
+            canvas.bind("<ButtonPress-1>", on_press)
+            canvas.bind("<B1-Motion>", on_move)
+            canvas.bind("<ButtonRelease-1>", on_release)
+            canvas.bind("<Escape>", on_escape)
+            window.bind("<Escape>", on_escape)
+            window.focus_force()
+
+            window.after(int(max(1, timeout_s) * 1000), lambda: close(None))
+            poll()
+        except Exception as exc:
+            error(f"框选窗口创建失败：{exc}")
+            close(None)
+
+    run_in_tk(build)
+    if not done.wait(timeout=timeout_s + 5):
+        warn("框选等待超时")
+        return None
+    bbox = result.get("bbox")
+    return bbox if isinstance(bbox, tuple) else None
+
+
 def tooltip_pixel_size(w: int, h: int, settings: UiSettings) -> tuple[int, int]:
     """
     按配置的字符宽 / 行数估算弹窗像素尺寸，作为定位时的占位大小。
@@ -302,6 +441,10 @@ HINT_NO_SELECTION_TEXT = "未获取到文本"
 HINT_FAILURE_TEXT = "翻译失败"
 HINT_INTERRUPTED_TEXT = "翻译已中断"
 HINT_EXIT_TEXT = "正在退出..."
+HINT_OCR_SELECTING_TEXT = "框选区域，Esc 取消"
+HINT_OCR_BUSY_TEXT = "识别中..."
+HINT_OCR_CANCELLED_TEXT = "OCR 已取消"
+HINT_OCR_FAILURE_TEXT = "OCR 失败"
 
 # 定时复位用的代次与 after 句柄：只有最后一次状态更新有权复位
 _HINT_TOKEN = 0
@@ -331,7 +474,7 @@ def _hint_style(msg: str, theme: str | None = None) -> tuple[str, str, str]:
     # 先判错误：「翻译中断」也含「翻译中」，不能误判成忙碌
     if any(key in msg for key in ("失败", "未获取", "中断", "错误")):
         return palette["error"]
-    if "翻译中" in msg:
+    if any(key in msg for key in ("翻译中", "识别中")):
         return palette["busy"]
     if "退出" in msg:
         return palette["exit"]

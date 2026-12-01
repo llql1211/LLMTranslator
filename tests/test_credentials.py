@@ -95,7 +95,7 @@ def test_main_takes_api_key_from_credentials(make_app, build_config, tmp_path, m
     monkeypatch.setenv(CREDENTIALS_ENV_VAR, str(tmp_path / "credentials.toml"))
     credentials.save_credential("cloud", "sk-from-file")
     text = build_config() + '''
-active_model = "m1"
+active_translate_model = "m1"
 
 [[platforms]]
 name = "cloud"

@@ -42,6 +42,6 @@ ollama run 你的模型名称      # 终端里试一句翻译
 1. 启动 Ollama 服务（`ollama serve`，桌面版通常常驻后台）。
 2. 在 `data/config.toml` 里新增一个 `api_key = ""` 的平台，`base_url` 填 `http://localhost:11434/api/generate`。
 3. 新增一个模型指向该平台，`model_name` 填第 4 步起的名字，并按模型设置 `prompt_template`。
-4. 把 `active_model` 改成这个模型名，重启程序。
+4. 把 `active_translate_model` 改成这个模型名，重启程序。
 
 完整示例见 [配置参考](configuration.md#平台与模型)。

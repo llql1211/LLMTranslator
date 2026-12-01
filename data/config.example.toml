@@ -2,57 +2,88 @@
 # 字段说明见 docs/configuration.md；生成参数注释掉即使用服务端默认值。
 
 # ===== 翻译 =====
+
 target_lang = "Chinese"
 prompt_template = "将以下文本翻译为 {target_lang}，注意只需要输出翻译后的结果，不要额外解释：{input_text}"
 stream = true
 stream_include_usage = true  # OpenAI 流式请求统计 token；服务端不支持 stream_options 时改为 false
 
+# 当前用于「选中文本翻译」的模型名，对应下方 [[models]] 中的 name
+active_translate_model = "example-cloud"
+
+
+# ===== OCR 截图翻译 =====
+# 截图 → 视觉模型识别原文 → 交给上面的翻译流程；以下字段均可省略。
+
+hotkey_ocr = "<ctrl>+<shift>+r"
+
+# 当前用于「图片识别」的模型名，必须支持看图；留空表示复用 active_translate_model
+active_ocr_model = ""
+
+ocr_recognition_prompt = '请逐字转录图片中的全部文字，保留原有换行与段落结构。只输出识别出的文字，不要解释、不要翻译、不要添加任何前后缀。'
+ocr_show_recognized_text = false  # 翻译前是否先用定时弹窗显示识别出的原文
+
+ocr_max_image_side = 2048
+ocr_image_quality = 85
+
+ocr_request_timeout_s = 120       # 图片识别请求超时；本地视觉模型在 CPU 上很慢，可调大
+ocr_selection_timeout_s = 30      # 框选等待超时，超时按取消处理
+ocr_temperature = 0.0             # -1 表示不向请求发送 temperature
+
+
 # ===== 外观 =====
+
 theme = "light"  # light / dark，重启后生效
+
 # 主题专属配色（显式设置 theme 后使用）
 tooltip_background_color_light = "#FFFFE0"
 tooltip_text_color_light = "#000000"
 tooltip_background_color_dark = "#2B2B2B"
 tooltip_text_color_dark = "#EAEAEA"
+
 tooltip_offset_x = 20  # 与鼠标的间距；靠边时弹窗自动换到另一侧
 tooltip_offset_y = 20
 tooltip_result_max_width = 36
 tooltip_result_max_height = 12
 tooltip_duration_ms = 1500
-hint_error_duration_ms = 3000  # 状态栏保持「翻译失败」的时长；下一次热键会立即打断
+hint_error_duration_ms = 3000  # 状态栏保持错误文案的时长；下一次热键会立即打断
+
 # 译文弹窗字体与字号（磅），重启后生效；字体名填本机已安装的字体
 tooltip_font_family = "Microsoft YaHei"
-tooltip_font_size = 11           # 建议 6~72
+tooltip_font_size = 11  # 建议 6~72
+
 # 旧字段，仅未设置 theme 时生效
 tooltip_background_color = "#FFFFE0"
 tooltip_text_color = "#000000"
 
-# ===== 生成参数 =====
+
+# ===== 生成参数（对翻译请求生效）=====
+
 temperature = 0.7
 top_p = 0.6
 top_k = 20                  # Ollama 扩展参数，严格校验的云端 API 可注释掉
 repetition_penalty = 1.05   # 同上
 max_tokens = 4096
 
+
 # ===== 热键 =====
+
 hotkey_translate = "<ctrl>+<shift>+e"
 hotkey_quit = "<ctrl>+<shift>+q"
 
+
 # ===== 其他 =====
+
 restore_clipboard = false    # 翻译后是否恢复剪切板
 
-# ===== 平台与模型（表格数组放在末尾，先平台后模型） =====
+
+# ===== 平台与模型（表格数组放在最后；两者可以交织，按 name 引用）=====
 # 密钥不写在配置文件里：pixi run config set-key 平台名 密钥
 # 密钥保存在用户数据目录的独立文件中，详见 docs/configuration.md
-active_model = "example-cloud"
 
 [[platforms]]
 name = "example-paratera"
 base_url = ""          # 有密钥时填服务根地址，自动补全 /v1/chat/completions
-
-[[platforms]]
-name = "example-ollama"
-base_url = "http://localhost:11434/api/generate"  # 无需密钥时填此原生地址
 
 [[models]]
 name = "example-cloud"
@@ -60,6 +91,10 @@ platform = "example-paratera"
 model_name = ""
 # prompt_template = "该模型专用提示词：{input_text}"
 # extra_body = { thinking = { type = "disabled" } }  # 仅 OpenAI 兼容格式生效
+
+[[platforms]]
+name = "example-ollama"
+base_url = "http://localhost:11434/api/generate"  # 无需密钥时填此原生地址
 
 [[models]]
 name = "example-local"

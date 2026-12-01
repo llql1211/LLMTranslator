@@ -24,7 +24,7 @@ tooltip_result_max_width = 30
 tooltip_result_max_height = 8
 tooltip_duration_ms = 1500
 restore_clipboard = false
-active_model = "m1"
+active_translate_model = "m1"
 
 [[platforms]]
 name = "cloud"
@@ -59,7 +59,7 @@ def test_show_prints_config_and_masks_secret(config_path, capsys):
     assert config_path in out
     assert "target_lang = Chinese" in out
     assert "stream = true" in out
-    assert "当前生效：模型 m1" in out
+    assert "当前翻译模型：m1" in out
     assert "sk-secret" not in out
     assert "****** (已隐藏)" in out
 
