@@ -619,9 +619,14 @@ def main_ocr() -> None:
 
     try:
         if run.cancel.cancelled:
+            set_hint_message(HINT_WAITING)
             return
         snapshot = grab_screen()
         if not _is_current(run) or snapshot is None:
+            if _is_current(run):
+                # 截图失败也要把状态栏从「框选区域」拉回来
+                warn("屏幕截图失败")
+                set_hint_message(HINT_OCR_FAILURE, hold_ms=HINT_ERROR_DURATION, reset_to=HINT_WAITING)
             return
 
         # 遮罩里显示快照本身：用户框到的内容就是即将识别的内容
@@ -659,6 +664,8 @@ def main_ocr() -> None:
         info(f"识别原文：{shorten(source)}")
         if OCR_SHOW_RECOGNIZED_TEXT:
             show_tooltip(source, RESULT_MAX_WIDTH, RESULT_MAX_HEIGHT, "timed")
+        # 识别与翻译是两段耗时操作，状态栏要如实反映当前阶段
+        set_hint_message(HINT_BUSY)
         _translate_and_show(source, run)
     finally:
         set_context(None)

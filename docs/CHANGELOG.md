@@ -21,6 +21,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/lang/zh-CN/
 
 ## [未发布]
 
+### Added
+
+- 截图 OCR 框选时整屏压暗、选区内恢复原亮度，并显示操作提示与选区尺寸；框选期间右上角状态栏保持在遮罩之上可见
+
+### Changed
+
+- 右上角状态栏新增独立的「框选」配色态（琥珀色强调条）；OCR 识别完成后明确切换为「翻译中...」
+
+### Fixed
+
+- OCR 截图失败时状态栏不再停留在「框选区域，Esc 取消」
+
 ## [0.3.1] - 2026-11-30
 
 ### Added

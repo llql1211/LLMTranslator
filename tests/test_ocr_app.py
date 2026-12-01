@@ -38,7 +38,7 @@ def test_ocr_success_translates_recognized_text(app, ocr):
 
     assert ocr["translated"] == ["Hello"]
     assert ocr["tooltips"] == [("你好", app.RESULT_MAX_WIDTH, app.RESULT_MAX_HEIGHT, "persistent")]
-    assert ocr["hints"] == ["框选区域，Esc 取消", "识别中...", "等待快捷键..."]
+    assert ocr["hints"] == ["框选区域，Esc 取消", "识别中...", "翻译中...", "等待快捷键..."]
 
 
 def test_ocr_cancel_does_not_translate(app, ocr, monkeypatch):
@@ -58,6 +58,16 @@ def test_ocr_failure_shows_timed_error(app, ocr):
     app.main_ocr()
 
     assert ocr["tooltips"] == [("OCR 失败", 15, 1, "timed")]
+    assert ocr["translated"] == []
+
+
+def test_ocr_snapshot_failure_does_not_leave_selecting_hint(app, ocr, monkeypatch):
+    monkeypatch.setattr(app, "grab_screen", lambda: None)
+    monkeypatch.setattr(app, "select_ocr_region", lambda *_a, **_k: pytest.fail("不应框选"))
+
+    app.main_ocr()
+
+    assert ocr["hints"] == ["框选区域，Esc 取消", "OCR 失败"]
     assert ocr["translated"] == []
 
 

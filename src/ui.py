@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import base64
+import io
 import queue
 import sys
 import threading
@@ -14,6 +16,7 @@ import tkinter
 import tkinter.font
 
 import pyautogui
+from PIL import Image
 from pynput import mouse
 
 from api import record_error, record_error_message
@@ -22,6 +25,11 @@ from logger import error, info, warn
 STREAM_POLL_MS = 50
 # 弹窗刚出现的一小段时间忽略外部点击，避免选中文本后的松手/误触立刻把它关掉
 CLOSE_CLICK_GRACE_S = 0.25
+
+# 框选遮罩：选区外压暗，选区内贴回原亮度画面
+OVERLAY_DIM_RATIO = 0.55
+SELECTION_OUTLINE_COLOR = "#FFFFFF"
+OVERLAY_HINT_TEXT = "拖动框选要识别的区域，Esc 取消"
 
 
 # ---------------------------------------------------------------------------
@@ -99,6 +107,60 @@ def virtual_screen_bounds() -> tuple[int, int, int, int]:
         return 0, 0, 1920, 1080
 
 
+def decode_snapshot(png_b64: str) -> Image.Image | None:
+    """把 base64 PNG 快照解码成 RGB 图，失败返回 None（遮罩退化为纯色背景）。"""
+    if not png_b64:
+        return None
+    try:
+        image = Image.open(io.BytesIO(base64.b64decode(png_b64)))
+        return image.convert("RGB")
+    except Exception as exc:
+        warn(f"快照解码失败：{exc}")
+        return None
+
+
+def encode_png(image: Image.Image) -> str:
+    """PIL 图像编码成 base64 PNG，供 Tk PhotoImage 直接读取。"""
+    buffer = io.BytesIO()
+    image.save(buffer, format="PNG")
+    return base64.b64encode(buffer.getvalue()).decode("ascii")
+
+
+def dim_snapshot(image: Image.Image, ratio: float = OVERLAY_DIM_RATIO) -> Image.Image:
+    """整屏与纯黑按比例混合，得到压暗后的遮罩背景。"""
+    ratio = min(1.0, max(0.0, ratio))
+    return Image.blend(image, Image.new("RGB", image.size, (0, 0, 0)), ratio)
+
+
+def snapshot_region_png_b64(
+    image: Image.Image,
+    bbox: tuple[int, int, int, int],
+    bounds: tuple[int, int, int, int],
+) -> str | None:
+    """按屏幕绝对坐标裁出原亮度选区并编码；越界夹到快照范围内，空矩形返回 None。"""
+    left, top, right, bottom = bounds
+    x1 = max(bbox[0], left) - left
+    y1 = max(bbox[1], top) - top
+    x2 = min(bbox[2], right) - left
+    y2 = min(bbox[3], bottom) - top
+    if x2 <= x1 or y2 <= y1:
+        return None
+    return encode_png(image.crop((x1, y1, x2, y2)))
+
+
+def _raise_hint_above_overlay() -> None:
+    """让右上角状态栏浮在框选遮罩之上，框选期间仍能看到当前状态。"""
+    root = _HINT_ROOT
+    if root is None:
+        return
+    try:
+        if root.winfo_exists():
+            root.attributes("-topmost", True)
+            root.lift()
+    except (AttributeError, tkinter.TclError):
+        pass
+
+
 # 当前框选会话：新一轮开始前先关掉旧的遮罩，避免多个窗口叠在一起
 _REGION_SESSION: dict[str, object] = {}
 
@@ -111,7 +173,7 @@ def select_region(
     """
     显示覆盖虚拟桌面的快照遮罩，让用户拖拽框选 OCR 区域。
 
-    - background_png_b64：base64 PNG 快照；给出时遮罩显示它，做到所见即所得
+    - background_png_b64：base64 PNG 快照；给出时遮罩显示压暗后的它，选区内贴回原亮度
     - 返回屏幕绝对坐标的 (left, top, right, bottom)；Esc、超时、取消或框太小返回 None
     - 所有 Tk 操作都投递到唯一的 UI 线程；调用方可以在任意 worker 线程等待
     """
@@ -119,6 +181,7 @@ def select_region(
     done = threading.Event()
     holder: dict[str, object] = {}
     left, top, right, bottom = virtual_screen_bounds()
+    bounds = (left, top, right, bottom)
     width, height = max(1, right - left), max(1, bottom - top)
 
     previous = _REGION_SESSION.pop("close", None)
@@ -164,35 +227,85 @@ def select_region(
             canvas = tkinter.Canvas(window, highlightthickness=0, bg="#000000")
             canvas.pack(fill="both", expand=True)
 
-            if background_png_b64:
-                # PhotoImage(data=...) 接受 base64 字符串；引用挂在 canvas 上防止被回收
-                image = tkinter.PhotoImage(data=background_png_b64, format="png")
+            # 快照只解码一次：拖拽时从同一张原图裁选区，避免每帧重新解码整屏
+            source_image = decode_snapshot(background_png_b64 or "")
+            dim_b64 = encode_png(dim_snapshot(source_image)) if source_image is not None else ""
+            # PhotoImage(data=...) 接受 base64 字符串；引用挂在 canvas 上防止被回收
+            background = dim_b64 or (background_png_b64 or "")
+            if background:
+                image = tkinter.PhotoImage(data=background, format="png")
                 canvas.create_image(0, 0, anchor="nw", image=image)
-                canvas._region_image = image  # type: ignore[attr-defined]
+                canvas._region_dim_image = image  # type: ignore[attr-defined]
+
+            # 遮罩顶部的操作提示：状态栏被整屏遮罩盖住时也能看到当前处于框选态
+            banner_w, banner_h = 300, 38
+            canvas.create_rectangle(
+                (width - banner_w) // 2, 18, (width + banner_w) // 2, 18 + banner_h,
+                fill="#1F1F1F", outline="",
+            )
+            canvas.create_text(
+                width // 2, 18 + banner_h // 2,
+                text=OVERLAY_HINT_TEXT,
+                fill="#FFFFFF", font=("Microsoft YaHei", 11, "bold"),
+            )
 
             holder["window"] = window
             holder["canvas"] = canvas
             holder["start"] = None
             holder["rect"] = None
+            holder["bright_item"] = None
+            holder["size_item"] = None
+
+            def clear_selection_items() -> None:
+                """删掉上一帧的选区元素，重建时保持绘制顺序：原图 → 边框 → 尺寸。"""
+                for key in ("rect", "bright_item", "size_item"):
+                    item = holder.get(key)
+                    if item is None:
+                        continue
+                    try:
+                        canvas.delete(item)  # type: ignore[attr-defined]
+                    except Exception:
+                        pass
+                    holder[key] = None
+
+            def update_selection(x1_root: int, y1_root: int, x2_root: int, y2_root: int) -> None:
+                """选区内贴回原亮度画面，选区外继续保持压暗。"""
+                clear_selection_items()
+                x1, x2 = sorted((x1_root, x2_root))
+                y1, y2 = sorted((y1_root, y2_root))
+                if source_image is not None:
+                    bright_b64 = snapshot_region_png_b64(source_image, (x1, y1, x2, y2), bounds)
+                    if bright_b64:
+                        try:
+                            bright = tkinter.PhotoImage(data=bright_b64, format="png")
+                        except Exception:
+                            bright = None
+                        if bright is not None:
+                            canvas._region_bright_image = bright  # type: ignore[attr-defined]
+                            holder["bright_item"] = canvas.create_image(
+                                x1 - left, y1 - top, anchor="nw", image=bright
+                            )
+                holder["rect"] = canvas.create_rectangle(
+                    x1 - left, y1 - top, x2 - left, y2 - top,
+                    outline=SELECTION_OUTLINE_COLOR, width=2,
+                )
+                if x1_root != x2_root or y1_root != y2_root:
+                    holder["size_item"] = canvas.create_text(
+                        x2 - left + 10, y2 - top + 16,
+                        text=f"{x2 - x1} × {y2 - y1}",
+                        fill="#FFFFFF", anchor="nw", font=("Microsoft YaHei", 10),
+                    )
 
             def on_press(event) -> None:
-                holder["start"] = (event.x_root, event.y_root)
-                x, y = event.x, event.y
-                holder["rect"] = canvas.create_rectangle(
-                    x, y, x + 1, y + 1,
-                    outline="#FFFFFF", fill="#FFFFFF", stipple="gray50", width=1,
-                )
+                start = (event.x_root, event.y_root)
+                holder["start"] = start
+                update_selection(*start, *start)
 
             def on_move(event) -> None:
                 start = holder.get("start")
-                rect = holder.get("rect")
-                if start is None or rect is None:
+                if start is None:
                     return
-                x1 = min(start[0], event.x_root) - left
-                y1 = min(start[1], event.y_root) - top
-                x2 = max(start[0], event.x_root) - left
-                y2 = max(start[1], event.y_root) - top
-                canvas.coords(rect, x1, y1, x2, y2)
+                update_selection(start[0], start[1], event.x_root, event.y_root)
 
             def on_release(event) -> None:
                 start = holder.get("start")
@@ -223,6 +336,7 @@ def select_region(
             canvas.bind("<Escape>", on_escape)
             window.bind("<Escape>", on_escape)
             window.focus_force()
+            _raise_hint_above_overlay()
 
             window.after(int(max(1, timeout_s) * 1000), lambda: close(None))
             poll()
@@ -455,12 +569,14 @@ _HINT_RESET_AFTER = None
 _HINT_STYLES = {
     "light": {
         "idle": ("#FFFFFF", "#24292F", "#2E7D32"),
+        "selecting": ("#FFF8E1", "#5D4037", "#F9A825"),
         "busy": ("#FFFFFF", "#24292F", "#1976D2"),
         "error": ("#FFFFFF", "#B3261E", "#D32F2F"),
         "exit": ("#FFFFFF", "#6B7280", "#9CA3AF"),
     },
     "dark": {
         "idle": ("#2B3038", "#F0F2F5", "#66BB6A"),
+        "selecting": ("#4A3B1E", "#FFF4D6", "#FFB300"),
         "busy": ("#1B3A4B", "#EAF6FF", "#29B6F6"),
         "error": ("#452A2A", "#FFE9E9", "#EF5350"),
         "exit": ("#33383F", "#E0E0E0", "#90A4AE"),
@@ -469,14 +585,16 @@ _HINT_STYLES = {
 
 
 def _hint_style(msg: str, theme: str | None = None) -> tuple[str, str, str]:
-    """根据提示文案与主题挑选配色，让等待/翻译/出错/退出一眼可辨"""
+    """根据提示文案与主题挑选配色，让等待/框选/翻译/出错/退出一眼可辨"""
     palette = _HINT_STYLES.get(theme or _HINT_THEME, _HINT_STYLES["light"])
     # 先判错误：「翻译中断」也含「翻译中」，不能误判成忙碌
     if any(key in msg for key in ("失败", "未获取", "中断", "错误")):
         return palette["error"]
+    if "框选" in msg:
+        return palette["selecting"]
     if any(key in msg for key in ("翻译中", "识别中")):
         return palette["busy"]
-    if "退出" in msg:
+    if any(key in msg for key in ("退出", "取消")):
         return palette["exit"]
     return palette["idle"]
 
