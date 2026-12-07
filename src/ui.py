@@ -30,8 +30,9 @@ CLOSE_CLICK_GRACE_S = 0.25
 PIN_BUTTON_SIZE = 32
 PIN_BUTTON_GAP = 4
 PINNED_TITLE = "译文已固定"
-# 固定栏长按多久后才允许拖动，避免点标题时误挪窗口
-PIN_DRAG_HOLD_MS = 300
+# 固定栏按下后要移动多少像素才算真正拖动：纯点标题不挪窗口，又不像长按方案
+# 那样让窗口先僵住一段时间再突然跳到光标处（拖动初期的卡顿）
+PIN_DRAG_THRESHOLD_PX = 4
 
 # 框选遮罩：选区外压暗，选区内贴回原亮度画面
 OVERLAY_DIM_RATIO = 0.55
@@ -904,37 +905,41 @@ def _pin_window(root, text_area) -> None:
 
         text_area.pack(side="top", fill=tkinter.BOTH, expand=True)
 
-        # 长按固定栏（标题/空白区）才允许拖动，短按不会误挪窗口
-        drag = {"after": None, "active": False, "offset": (0, 0)}
-
-        def activate() -> None:
-            drag["active"] = True
+        # 按下后移动超过阈值才进入拖动：纯点标题不会误挪窗口，而真正的拖动
+        # 从第一个越过阈值的运动事件起就跟住光标，没有长按带来的起步卡顿
+        drag = {
+            "pressed": False,
+            "dragging": False,
+            "press": (0, 0),
+            "offset": (0, 0),
+        }
 
         def on_press(event) -> None:
+            drag["pressed"] = True
+            drag["dragging"] = False
+            drag["press"] = (event.x_root, event.y_root)
             drag["offset"] = (
                 event.x_root - root.winfo_rootx(),
                 event.y_root - root.winfo_rooty(),
             )
-            drag["active"] = False
-            try:
-                drag["after"] = root.after(PIN_DRAG_HOLD_MS, activate)
-            except (AttributeError, tkinter.TclError):
-                pass
 
         def on_move(event) -> None:
-            if not drag["active"]:
+            if not drag["pressed"]:
                 return
+            if not drag["dragging"]:
+                px, py = drag["press"]
+                if (
+                    abs(event.x_root - px) < PIN_DRAG_THRESHOLD_PX
+                    and abs(event.y_root - py) < PIN_DRAG_THRESHOLD_PX
+                ):
+                    return
+                drag["dragging"] = True
             ox, oy = drag["offset"]
             root.geometry(f"+{event.x_root - ox}+{event.y_root - oy}")
 
         def on_release(_event=None) -> None:
-            if drag["after"] is not None:
-                try:
-                    root.after_cancel(drag["after"])
-                except (AttributeError, tkinter.TclError):
-                    pass
-                drag["after"] = None
-            drag["active"] = False
+            drag["pressed"] = False
+            drag["dragging"] = False
 
         for widget in (header, label):
             widget.bind("<ButtonPress-1>", on_press)

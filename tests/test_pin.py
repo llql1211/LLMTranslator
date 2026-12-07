@@ -293,8 +293,8 @@ def test_closing_tooltip_also_destroys_pin_button(pin_state, monkeypatch):
     assert ui._PIN_BUTTON_ROOT is None
 
 
-def test_pinned_window_drags_after_long_press(pin_state, monkeypatch):
-    """固定栏长按后才可拖动，短按或没到时长不动窗口"""
+def test_pinned_window_drags_after_threshold(pin_state, monkeypatch):
+    """按下后位移超过阈值才拖动：点标题不误挪，真正拖动立即跟随光标"""
     fake = FakeTkinter()
     monkeypatch.setattr(ui, "tkinter", fake)
 
@@ -309,18 +309,15 @@ def test_pinned_window_drags_after_long_press(pin_state, monkeypatch):
 
     # 固定窗在 (100, 200)，按下点 (110, 210) → 拖拽偏移 (10, 10)
     on_press(SimpleNamespace(x_root=110, y_root=210))
-    target = SimpleNamespace(x_root=160, y_root=250)
-    on_move(target)
-    assert root.geometry_value == "+11+22", "还没按够时长，不能拖动"
+    on_move(SimpleNamespace(x_root=112, y_root=212))  # 手抖 2px，未过阈值
+    assert root.geometry_value == "+11+22", "轻微抖动不该挪窗口"
 
-    for ms, fn in root.after_calls:
-        if ms == ui.PIN_DRAG_HOLD_MS:
-            fn()
-    on_move(target)
+    on_move(SimpleNamespace(x_root=160, y_root=250))  # 越过阈值后立刻跟随
     assert root.geometry_value == "+150+240"
 
     on_release()
-    assert root.cancelled, "松手后取消长按定时器"
+    on_move(SimpleNamespace(x_root=200, y_root=300))  # 松手后事件不再生效
+    assert root.geometry_value == "+150+240", "松手后不该继续拖动"
 
 
 def test_recently_closed_pinned_still_blocks_click(pin_state, monkeypatch):
