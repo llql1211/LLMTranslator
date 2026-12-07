@@ -231,5 +231,6 @@ def test_create_tooltip_window_uses_toplevel_when_master_given():
 
     ui.create_tooltip_window(11, 22, 30, 8, settings, tk=fake, master=master)
 
-    assert master.toplevels == [threading.current_thread()]
+    # 一个译文窗 + 一个外侧大头针按钮，两个 Toplevel 都在 Tk 线程里创建
+    assert master.toplevels == [threading.current_thread(), threading.current_thread()]
     assert fake.tk_count == 0

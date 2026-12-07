@@ -24,6 +24,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/lang/zh-CN/
 ### Added
 
 - 截图 OCR 框选时整屏压暗、选区内恢复原亮度，并显示操作提示与选区尺寸；框选期间右上角状态栏保持在遮罩之上可见
+- 译文弹窗右侧外面新增圆形大头针按钮（顶边与弹窗平齐，弹窗移动时跟随；图标为直立图钉轮廓：平顶、窄颈、外扩下摆、短针尖），点击后转为独立固定窗：顶部显示「译文已固定」与 × 关闭按钮，长按顶部可拖动，固定窗不再随新翻译任务被复用或改写
 
 ### Changed
 
@@ -32,6 +33,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/lang/zh-CN/
 ### Fixed
 
 - OCR 截图失败时状态栏不再停留在「框选区域，Esc 取消」
+- 点击已固定的译文窗不再被误判为「点击译文窗外部」而关掉当前译文弹窗
 
 ## [0.3.1] - 2026-11-30
 

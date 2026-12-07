@@ -106,8 +106,11 @@ class FakeTkinter:
         self.text = None
 
     def Tk(self):
-        self.root = FakeRoot()
-        return self.root
+        # 建窗会再建一个外侧按钮窗；fake.root 仍指向先创建的译文窗
+        root = FakeRoot()
+        if self.root is None:
+            self.root = root
+        return root
 
     def Text(self, master, **kwargs):
         self.text = FakeWidget(master, **kwargs)

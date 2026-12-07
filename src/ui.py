@@ -26,6 +26,13 @@ STREAM_POLL_MS = 50
 # 弹窗刚出现的一小段时间忽略外部点击，避免选中文本后的松手/误触立刻把它关掉
 CLOSE_CLICK_GRACE_S = 0.25
 
+# 译文窗右侧外面的圆形大头针按钮：独立小窗，顶边与译文窗平齐
+PIN_BUTTON_SIZE = 32
+PIN_BUTTON_GAP = 4
+PINNED_TITLE = "译文已固定"
+# 固定栏长按多久后才允许拖动，避免点标题时误挪窗口
+PIN_DRAG_HOLD_MS = 300
+
 # 框选遮罩：选区外压暗，选区内贴回原亮度画面
 OVERLAY_DIM_RATIO = 0.55
 SELECTION_OUTLINE_COLOR = "#FFFFFF"
@@ -542,6 +549,15 @@ _TOOLTIP_CLEANUP: Callable[[], None] | None = None
 # 译文窗是单例：每一次显示都会递增代次，延迟写入据此丢弃上一轮的残留回调
 _TOOLTIP_GEN = 0
 
+# 已固定的译文窗：从单例槽摘下后登记在这里，每扇窗靠自己的 × 关闭
+_PINNED: list = []
+
+# 刚关掉的固定窗矩形：× 的点击会被新译文窗的全局监听看到，短暂保留命中区避免误关
+_PINNED_JUST_CLOSED: tuple[int, int, int, int, float] | None = None
+
+# 当前译文窗外侧的大头针按钮（独立 Toplevel，跟随译文窗移动）
+_PIN_BUTTON_ROOT = None
+
 # 右上角常驻提示框
 _HINT_ROOT = None
 _HINT_LABEL = None
@@ -666,6 +682,39 @@ def is_point_in_hint(x: int, y: int) -> bool:
         return False
 
 
+def _widget_rect(root) -> tuple[int, int, int, int] | None:
+    """取窗口的屏幕矩形 (left, top, right, bottom)，拿不到时返回 None"""
+    try:
+        if not root.winfo_exists():
+            return None
+        x1, y1 = root.winfo_rootx(), root.winfo_rooty()
+        return x1, y1, x1 + root.winfo_width(), y1 + root.winfo_height()
+    except (AttributeError, tkinter.TclError):
+        return None
+
+
+def is_point_in_pin_button(x: int, y: int) -> bool:
+    """屏幕坐标是否落在大头针按钮上；点它不算「点击译文窗外部」"""
+    rect = _widget_rect(_PIN_BUTTON_ROOT)
+    return rect is not None and rect[0] <= x <= rect[2] and rect[1] <= y <= rect[3]
+
+
+def is_point_in_pinned(x: int, y: int) -> bool:
+    """屏幕坐标是否落在任一固定窗内；点固定窗也不算「点击当前译文窗外部」"""
+    for root in _PINNED:
+        rect = _widget_rect(root)
+        if rect is not None and rect[0] <= x <= rect[2] and rect[1] <= y <= rect[3]:
+            return True
+
+    # 刚关闭的固定窗：× 的按下事件早于按钮回调，等全局监听真正检查时窗口已销毁，
+    # 靠这段短暂的残留命中区避免把同一次点击当成「点了当前译文窗外部」。
+    recent = _PINNED_JUST_CLOSED
+    if recent is not None and time.monotonic() - recent[4] < CLOSE_CLICK_GRACE_S:
+        if recent[0] <= x <= recent[2] and recent[1] <= y <= recent[3]:
+            return True
+    return False
+
+
 def create_tooltip_window(
     x: int, y: int, w: int, h: int, settings: UiSettings, tk=tkinter, master=None
 ) -> tuple:
@@ -713,7 +762,208 @@ def create_tooltip_window(
     )
     text_area.pack(fill=tk.BOTH, expand=True)
 
+    try:
+        root._tooltip_settings = settings  # type: ignore[attr-defined]
+    except Exception:
+        pass
+    _create_pin_button(root, settings, border, tk, master)
+
     return root, text_area
+
+
+def _create_pin_button(parent, settings: UiSettings, border: str, tk, master) -> object | None:
+    """在译文窗右侧外面建一个独立的大头针按钮，顶边与译文窗平齐。
+
+    单独用 Toplevel 才能落到窗口外面；透明底色让方形窗口只剩圆形按钮。
+    译文窗移动时通过 <Configure> 跟随，假 tkinter 不支持时静默降级。
+    """
+    global _PIN_BUTTON_ROOT
+    button_root = None
+    try:
+        button_root = tk.Toplevel(master) if master is not None else tk.Tk()
+        button_root.overrideredirect(True)
+        button_root.attributes("-topmost", True)
+        button_root.attributes("-transparentcolor", settings.background_color)
+        button_root.configure(bg=settings.background_color)
+        size = PIN_BUTTON_SIZE
+        button_root.geometry(f"{size}x{size}")
+
+        canvas = tk.Canvas(
+            button_root,
+            width=size,
+            height=size,
+            bg=settings.background_color,
+            highlightthickness=0,
+            bd=0,
+        )
+        canvas.pack(fill="both", expand=True)
+        circle_fill = _blend_color(settings.background_color, settings.text_color, 0.12)
+        canvas.create_oval(1, 1, size - 1, size - 1, fill=circle_fill, outline=border)
+        # 简笔图钉：横向平顶 → 窄颈 → 下摆外扩的锥身 → 短针尖，只画轮廓。
+        # joinstyle 显式用 miter：默认的 round 会把顶角削掉一块，看起来像左上角缺个口。
+        outline = {"outline": settings.text_color, "width": 2, "fill": "", "joinstyle": "miter"}
+        canvas.create_polygon(
+            16, 20, 8, 20, 12, 15, 12, 7, 20, 7, 20, 15, 24, 20,
+            **outline,
+        )
+        canvas.create_line(16, 20, 16, 26, fill=settings.text_color, width=2)
+        canvas.bind("<Button-1>", lambda _event, p=parent: _on_pin_clicked(p))
+
+        def follow(_event=None) -> None:
+            rect = _widget_rect(parent)
+            if rect is None or not button_root.winfo_exists():
+                return
+            button_root.geometry(f"+{rect[2] + PIN_BUTTON_GAP}+{rect[1]}")
+
+        parent.bind("<Configure>", follow)
+        try:
+            button_root.after(0, follow)
+        except (AttributeError, tkinter.TclError):
+            pass
+    except (AttributeError, tkinter.TclError):
+        pass
+
+    if button_root is not None:
+        previous, _PIN_BUTTON_ROOT = _PIN_BUTTON_ROOT, button_root
+        if previous is not None:
+            try:
+                if previous.winfo_exists():
+                    previous.destroy()
+            except (AttributeError, tkinter.TclError):
+                pass
+    return button_root
+
+
+def _destroy_pin_button(root=None) -> None:
+    """销毁译文窗外侧的大头针按钮（Tk 线程内）。"""
+    global _PIN_BUTTON_ROOT
+    button_root, _PIN_BUTTON_ROOT = _PIN_BUTTON_ROOT, None
+    if root is not None:
+        try:
+            root.bind("<Configure>", "")
+        except (AttributeError, tkinter.TclError):
+            pass
+    if button_root is None:
+        return
+    try:
+        if button_root.winfo_exists():
+            button_root.destroy()
+    except (AttributeError, tkinter.TclError):
+        pass
+
+
+def _on_pin_clicked(root) -> None:
+    """大头针点击回调（Tk 线程内）：把当前译文窗摘成独立固定窗。"""
+    global _TOOLTIP_ROOT, _TOOLTIP_TEXT, _TOOLTIP_CLEANUP, _TOOLTIP_GEN, _PIN_BUTTON_ROOT
+    if _TOOLTIP_ROOT is not root or _TOOLTIP_TEXT is None:
+        return
+    try:
+        if not root.winfo_exists():
+            return
+    except tkinter.TclError:
+        return
+    text_area = _TOOLTIP_TEXT
+
+    # 停掉点外部关闭/定时关闭的监听，并递增代次让在途的流式写入与延迟回调作废
+    cleanup, _TOOLTIP_CLEANUP = _TOOLTIP_CLEANUP, None
+    if cleanup:
+        cleanup()
+    _TOOLTIP_GEN += 1
+    _TOOLTIP_ROOT = None
+    _TOOLTIP_TEXT = None
+
+    # 大头针按钮随译文窗消失，不再跟随移动
+    _destroy_pin_button(root)
+
+    _pin_window(root, text_area)
+
+
+def _pin_window(root, text_area) -> None:
+    """给窗口加一行带 × 的固定栏，并登记为固定窗（Tk 线程内）。"""
+    settings = getattr(root, "_tooltip_settings", None)
+    bg = settings.background_color if settings is not None else "#FFFFE0"
+    fg = settings.text_color if settings is not None else "#000000"
+    try:
+        header = tkinter.Frame(root, bg=bg)
+        text_area.pack_forget()
+        header.pack(side="top", fill="x")
+
+        label = tkinter.Label(
+            header, text=PINNED_TITLE, font=("Microsoft YaHei", 9),
+            bg=bg, fg=fg, anchor="w",
+        )
+        label.pack(side="left", padx=(8, 4), pady=(2, 2))
+
+        close_button = tkinter.Button(
+            header, text="×", font=("Microsoft YaHei", 11, "bold"),
+            bg=bg, fg=fg, activebackground=bg, activeforeground=fg,
+            relief="flat", bd=0, width=2,
+        )
+        close_button.pack(side="right", padx=(4, 6), pady=(2, 2))
+        close_button.config(command=lambda r=root: _close_pinned(r))
+
+        text_area.pack(side="top", fill=tkinter.BOTH, expand=True)
+
+        # 长按固定栏（标题/空白区）才允许拖动，短按不会误挪窗口
+        drag = {"after": None, "active": False, "offset": (0, 0)}
+
+        def activate() -> None:
+            drag["active"] = True
+
+        def on_press(event) -> None:
+            drag["offset"] = (
+                event.x_root - root.winfo_rootx(),
+                event.y_root - root.winfo_rooty(),
+            )
+            drag["active"] = False
+            try:
+                drag["after"] = root.after(PIN_DRAG_HOLD_MS, activate)
+            except (AttributeError, tkinter.TclError):
+                pass
+
+        def on_move(event) -> None:
+            if not drag["active"]:
+                return
+            ox, oy = drag["offset"]
+            root.geometry(f"+{event.x_root - ox}+{event.y_root - oy}")
+
+        def on_release(_event=None) -> None:
+            if drag["after"] is not None:
+                try:
+                    root.after_cancel(drag["after"])
+                except (AttributeError, tkinter.TclError):
+                    pass
+                drag["after"] = None
+            drag["active"] = False
+
+        for widget in (header, label):
+            widget.bind("<ButtonPress-1>", on_press)
+            widget.bind("<B1-Motion>", on_move)
+            widget.bind("<ButtonRelease-1>", on_release)
+    except (AttributeError, tkinter.TclError):
+        pass
+
+    # 即使固定栏创建失败，也留一条 Esc 退路，避免固定窗关不掉
+    root.bind("<Escape>", lambda _event, r=root: _close_pinned(r))
+    if root not in _PINNED:
+        _PINNED.append(root)
+    root.lift()
+
+
+def _close_pinned(root) -> None:
+    """关闭一扇固定窗：从登记表移除并销毁（Tk 线程内）。"""
+    global _PINNED_JUST_CLOSED
+    if root in _PINNED:
+        _PINNED.remove(root)
+    try:
+        if root.winfo_exists():
+            x1, y1 = root.winfo_rootx(), root.winfo_rooty()
+            _PINNED_JUST_CLOSED = (
+                x1, y1, x1 + root.winfo_width(), y1 + root.winfo_height(), time.monotonic()
+            )
+            root.destroy()
+    except tkinter.TclError:
+        pass
 
 
 def attach_close_handlers(
@@ -754,7 +1004,11 @@ def attach_close_handlers(
             try:
                 if not root.winfo_exists():
                     return
-                if is_point_in_hint(x, y):
+                if (
+                    is_point_in_hint(x, y)
+                    or is_point_in_pin_button(x, y)
+                    or is_point_in_pinned(x, y)
+                ):
                     return
                 x1 = root.winfo_rootx()
                 y1 = root.winfo_rooty()
@@ -1046,6 +1300,7 @@ def show_tooltip(
         cleanup, _TOOLTIP_CLEANUP = _TOOLTIP_CLEANUP, None
         if cleanup:
             cleanup()
+        _destroy_pin_button()
         try:
             if _TOOLTIP_ROOT and _TOOLTIP_ROOT.winfo_exists():
                 _TOOLTIP_ROOT.destroy()
@@ -1135,6 +1390,7 @@ def show_streaming_tooltip(
         cleanup, _TOOLTIP_CLEANUP = _TOOLTIP_CLEANUP, None
         if cleanup:
             cleanup()
+        _destroy_pin_button()
         try:
             if _TOOLTIP_ROOT and _TOOLTIP_ROOT.winfo_exists():
                 _TOOLTIP_ROOT.destroy()
