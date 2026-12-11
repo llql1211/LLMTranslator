@@ -1,6 +1,6 @@
 # LLMTranslator
 
-[配置](docs/configuration.md) | [模型与提示词](docs/models.md) | [Ollama 部署](docs/ollama.md) | [故障排查](docs/troubleshooting.md) | [开发](docs/development.md) | [更新日志](docs/CHANGELOG.md)
+[配置](docs/configuration.md) | [模型与提示词](docs/models.md) | [Ollama 部署](docs/ollama.md) | [故障排查](docs/troubleshooting.md) | [开发](docs/development.md) | [更新日志](CHANGELOG.md)
 
 选中文本 → 按热键 → 光标旁弹出译文；或按 OCR 热键 → 框选屏幕区域 → 自动识别并翻译。支持本地 Ollama 与 OpenAI 兼容 API，提供流式输出、深浅主题、token 统计和命令行改配置。
 
