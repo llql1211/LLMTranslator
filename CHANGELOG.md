@@ -21,13 +21,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/lang/zh-CN/
 
 ## [未发布]
 
+## [0.4.0] - 2026-12-11
+
 ### Added
 
+- 新增截图 OCR 翻译热键：框选屏幕区域后由视觉模型识别原文，再复用现有翻译链路输出译文；截图全程内存处理，不落盘
+- 新增按模型配置动态加载 presets 的机制，内置 DeepSeek OCR preset
+- 译文公式本地符号化：`$...$` 内的 LaTeX 转为 ε、a/b、√x 等可读文本，由 `formula_style` 配置切换（`unicode` 默认 / `latex` 保留原样），流式仅在公式未闭合时缓冲，不影响普通文本逐块显示
 - 截图 OCR 框选时整屏压暗、选区内恢复原亮度，并显示操作提示与选区尺寸；框选期间右上角状态栏保持在遮罩之上可见
 - 译文弹窗右侧外面新增圆形大头针按钮（顶边与弹窗平齐，弹窗移动时跟随；图标为直立图钉轮廓：平顶、窄颈、外扩下摆、短针尖），点击后转为独立固定窗：顶部显示「译文已固定」与 × 关闭按钮，拖动顶部可移动，固定窗不再随新翻译任务被复用或改写
 
 ### Changed
 
+- 配置键更名：`active_model` → `active_translate_model`、`ocr_model` → `active_ocr_model`，OCR 键 `ocr_prompt`/`ocr_show_source`/`ocr_timeout_s`/`ocr_region_timeout_s` → `ocr_recognition_prompt`/`ocr_show_recognized_text`/`ocr_request_timeout_s`/`ocr_selection_timeout_s`；旧键不再兼容，启动时提示迁移
+- 移除提示词末尾的公式说明，避免模型把它当正文复述
 - 右上角状态栏新增独立的「框选」配色态（琥珀色强调条）；OCR 识别完成后明确切换为「翻译中...」
 
 ### Fixed
@@ -97,6 +104,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/lang/zh-CN/
 
 - 显式设置 `theme` 后，旧颜色字段仍覆盖浅色模式配色的问题
 
-[未发布]: <https://github.com/llql1211/LLMTranslator/compare/v0.3.1...HEAD>
+[未发布]: <https://github.com/llql1211/LLMTranslator/compare/v0.4.0...HEAD>
+[0.4.0]: <https://github.com/llql1211/LLMTranslator/compare/v0.3.1...v0.4.0>
 [0.3.1]: <https://github.com/llql1211/LLMTranslator/compare/v0.3.0...v0.3.1>
 [0.3.0]: <https://github.com/llql1211/LLMTranslator/compare/v0.2.0...v0.3.0>
